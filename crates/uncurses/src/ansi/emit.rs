@@ -294,7 +294,7 @@ impl Writer<'_> {
     #[inline(always)]
     pub fn rgb_then(&mut self, r: u8, g: u8, b: u8, then: u8) {
         let part = |n: u8| {
-            let (word, len) = byte_digits(n);
+            let (word, len) = byte_digits_of(n);
             (word | ((b';' as u64) << (8 * len)), len + 1)
         };
         let ((r, r_len), (g, g_len)) = (part(r), part(g));
@@ -321,7 +321,7 @@ impl Writer<'_> {
     /// Write the decimal digits of a byte followed by `then`, in one store.
     #[inline(always)]
     pub fn decimal_u8_then(&mut self, n: u8, then: u8) {
-        let (word, len) = byte_digits(n);
+        let (word, len) = byte_digits_of(n);
         self.word(word | ((then as u64) << (8 * len)), len + 1);
     }
 
@@ -402,6 +402,19 @@ unsafe impl Emit for CsiSelective {
 /// `ESC [` as the low bytes of a little-endian word.
 const CSI: u64 = 0x5B1B;
 
+/// The number of decimal digits of `n`, which must be below 100 000.
+#[inline(always)]
+pub const fn decimal_len(n: u32) -> usize {
+    1 + (n >= 10) as usize + (n >= 100) as usize + (n >= 1_000) as usize + (n >= 10_000) as usize
+}
+
+/// The length of `CSI [n] final` as [`Writer::csi`] writes it, which leaves
+/// out a parameter of one.
+#[inline(always)]
+pub const fn csi_len(n: u32) -> usize {
+    if n == 1 { 3 } else { 3 + decimal_len(n) }
+}
+
 /// The most bytes [`Writer::csi`] and [`Writer::csi_selective`] write.
 pub const CSI_LEN: usize = 2 + MAX_DIGITS + 1;
 
@@ -441,6 +454,12 @@ macro_rules! count_csi {
             pub const fn get(self) -> u16 {
                 self.0.get()
             }
+
+            /// The number of bytes the sequence takes.
+            #[inline(always)]
+            pub const fn encoded_len(self) -> usize {
+                $crate::ansi::emit::csi_len(self.0.get() as u32)
+            }
         }
 
         impl From<::core::num::NonZeroU16> for $name {
@@ -474,6 +493,14 @@ macro_rules! coordinate_csi {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub struct $name(pub u16);
+
+        impl $name {
+            /// The number of bytes the sequence takes.
+            #[inline(always)]
+            pub const fn encoded_len(self) -> usize {
+                $crate::ansi::emit::csi_len(self.0 as u32 + 1)
+            }
+        }
 
         // SAFETY: `Writer::csi` writes at most `CSI_LEN` bytes.
         unsafe impl $crate::ansi::emit::Emit for $name {
@@ -545,6 +572,27 @@ pub const fn byte_digits(n: u8) -> (u64, usize) {
     let raw = (hundreds | (tens << 8) | (ones << 16)) as u64;
     let skip = ((raw | (1 << 16)).trailing_zeros() / 8) as usize;
     ((raw | 0x30_3030) >> (8 * skip), 3 - skip)
+}
+
+/// [`byte_digits`] of every byte, the digits in the low three bytes and
+/// their count in the top one: color parameters are mostly bytes, and one
+/// load from this kilobyte replaces the digit arithmetic.
+static BYTE_DIGITS: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let (word, len) = byte_digits(n as u8);
+        table[n] = word as u32 | (len as u32) << 24;
+        n += 1;
+    }
+    table
+};
+
+/// [`byte_digits`] from [`BYTE_DIGITS`].
+#[inline(always)]
+fn byte_digits_of(n: u8) -> (u64, usize) {
+    let entry = BYTE_DIGITS[usize::from(n)];
+    (u64::from(entry & 0x00FF_FFFF), (entry >> 24) as usize)
 }
 
 // ---------------------------------------------------------------------------
@@ -692,6 +740,26 @@ mod tests {
             let (word, len) = digits(n);
             let bytes = word.to_le_bytes();
             assert_eq!(&bytes[..len], n.to_string().as_bytes(), "{n}");
+            assert_eq!(decimal_len(n), len, "{n}");
+        }
+    }
+
+    #[test]
+    fn encoded_lengths_match_what_is_written() {
+        use crate::ansi::cursor::{Cha, Cub, Cup};
+        use crate::ansi::screen::{Rep, ScrollRegion};
+        for n in [1u16, 2, 9, 10, 99, 100, 999, 1000, 9999, 10000, 65534] {
+            for m in [0u16, 1, 9, 10, 99, 100, 65534] {
+                let cup = Cup::new(n, m);
+                assert_eq!(cup.encoded_len(), to_vec(&cup).len(), "{n} {m}");
+                let region = ScrollRegion { top: n, bottom: m };
+                assert_eq!(region.encoded_len(), to_vec(&region).len());
+            }
+            let rep = Rep::new(n).unwrap();
+            assert_eq!(rep.encoded_len(), to_vec(&rep).len(), "{n}");
+            let cub = Cub::new(n).unwrap();
+            assert_eq!(cub.encoded_len(), to_vec(&cub).len(), "{n}");
+            assert_eq!(Cha(n).encoded_len(), to_vec(&Cha(n)).len(), "{n}");
         }
     }
 
@@ -700,6 +768,7 @@ mod tests {
         for n in 0..=u8::MAX {
             let (word, len) = byte_digits(n);
             assert_eq!(&word.to_le_bytes()[..len], n.to_string().as_bytes());
+            assert_eq!(byte_digits_of(n), (word, len));
         }
     }
 
