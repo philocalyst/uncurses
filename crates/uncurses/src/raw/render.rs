@@ -39,6 +39,14 @@ impl Canvas {
             return;
         }
         self.painted = false;
+        if self.erase || self.wire_unknown {
+            // Start from a pen the terminal is known to have, closing a link
+            // the canvas left open.
+            let linked = self.pens.resolve(self.wire).1.is_some();
+            out.emit((*b"\x1b[m", linked.then_some(HYPERLINK_RESET)));
+            self.wire = Pen::DEFAULT;
+            self.wire_unknown = false;
+        }
         if self.erase {
             self.erase_screen(out);
         }
@@ -54,7 +62,6 @@ impl Canvas {
         if !self.keep_pen && self.wire != Pen::DEFAULT {
             self.set_pen(out, Pen::DEFAULT);
         }
-        self.collect_garbage();
     }
 
     /// Move the terminal's cursor to `(x, y)` with the cheapest sequence
@@ -88,22 +95,23 @@ impl Canvas {
     /// more than one of them changed, rather than an `EL` per row. A frame
     /// cleared to blank costs a move and three bytes.
     fn erase_blank_bottom(&mut self, out: &mut Vec<u8>) {
-        let w = usize::from(self.width);
-        let h = usize::from(self.height);
-        if w == 0 {
+        let (w, h) = (usize::from(self.width), usize::from(self.height));
+        if w == 0 || self.scratch.changed.iter().filter(|&&c| c).count() < 2 {
             return;
         }
-        let blank = |y: usize| {
-            let row = y * w..(y + 1) * w;
-            self.next
-                .glyph_words(row.clone())
-                .iter()
-                .all(|&g| g == u32::from(b' '))
-                && self.next.pen_words(row).iter().all(|&p| p == 0)
-        };
+        if self.scratch.blank.0.len() != w {
+            self.scratch.blank = (vec![u32::from(b' '); w], vec![0; w]);
+        }
         let mut top = h;
         let mut changed = 0;
-        while top > 0 && blank(top - 1) {
+        while top > 0 {
+            let row = (top - 1) * w..top * w;
+            let blank = self.next.glyph_words(row.clone()) == &self.scratch.blank.0[..]
+                && self.next.pen_words(row.clone()) == &self.scratch.blank.1[..];
+            // The erase reaches every row below; each must be the canvas's.
+            if !blank || !self.known(row) {
+                break;
+            }
             top -= 1;
             changed += usize::from(self.scratch.changed[top]);
         }
@@ -120,9 +128,15 @@ impl Canvas {
         self.scratch.changed[top..].fill(false);
     }
 
+    /// Whether the canvas may erase or scroll the cells `range`: it owns the
+    /// screen, or it drew every one of them.
+    #[inline]
+    pub(super) fn known(&self, range: std::ops::Range<usize>) -> bool {
+        self.owns_screen || !self.shown.glyph_words(range).contains(&Glyph::UNKNOWN.0)
+    }
+
     fn erase_screen(&mut self, out: &mut Vec<u8>) {
-        out.emit((b"\x1b[m", Cup::HOME, Ed::All));
-        self.wire = Pen::DEFAULT;
+        out.emit((Cup::HOME, Ed::All));
         self.cursor = Cursor::At { x: 0, y: 0 };
         self.shown.glyphs.fill(Glyph::SPACE);
         self.shown.pens.fill(Pen::DEFAULT);
@@ -161,6 +175,7 @@ impl Canvas {
             if let Some((from, pen)) = tail
                 && x >= from
                 && w - x > El::Right.max_len()
+                && self.known(row + x..row + w)
             {
                 // Everything from here on is blank in one erasable pen.
                 self.move_to(out, x as u16, y, false);
@@ -245,7 +260,7 @@ impl Canvas {
                     .zip(pens)
                     .take_while(|&(&g, &p)| g == Glyph::SPACE && p == pen)
                     .count();
-                if blanks >= MIN_ERASE {
+                if blanks >= MIN_ERASE && self.known(i..i + blanks) {
                     // Erase in place; the next glyph moves past the blanks.
                     if self.cursor != (Cursor::At { x: x as u16, y }) {
                         self.move_to(out, x as u16, y, false);
@@ -295,6 +310,10 @@ impl Canvas {
     fn draw(&mut self, out: &mut Vec<u8>, row: usize, x: usize, y: u16) -> usize {
         let i = row + x;
         let glyph = self.next.glyphs[i];
+        if glyph == Glyph::UNKNOWN {
+            // Never painted: not the canvas's to draw.
+            return x + 1;
+        }
         if glyph.is_continuation() {
             // Its owner drew it; only a malformed row reaches one alone.
             self.shown.glyphs[i] = glyph;
@@ -362,7 +381,7 @@ impl Canvas {
     /// with that pen. An erase writes the blanks with the background color,
     /// so the pen must show nothing else on a blank, and without background
     /// color erase it must have no background.
-    fn blank_tail(&self, row: usize) -> Option<(usize, Pen)> {
+    pub(super) fn blank_tail(&self, row: usize) -> Option<(usize, Pen)> {
         let w = usize::from(self.width);
         let glyphs = &self.next.glyphs[row..row + w];
         let pens = &self.next.pens[row..row + w];
@@ -466,8 +485,7 @@ impl Canvas {
         const SLOTS: usize = 256;
         if self.reduced.is_empty() {
             // A table pen never is a key, so it marks an empty slot.
-            self.reduced
-                .resize(SLOTS, (Pen::from_table_index(0), Pen::DEFAULT));
+            self.reduced.resize(SLOTS, (Pen::UNNAMED, Pen::DEFAULT));
         }
         let slot = (pen.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
         let (key, reduced) = self.reduced[slot];
@@ -480,38 +498,75 @@ impl Canvas {
         reduced
     }
 
-    /// Drop pen-table entries and clusters no frame refers to, once the
-    /// tables outgrow what the frames could use.
-    fn collect_garbage(&mut self) {
-        let budget = 4 * self.next.glyphs.len() + 1024;
-        if self.pens.len() > budget {
-            let mut live = vec![false; self.pens.len()];
-            for pen in self.next.pens.iter().chain(&self.shown.pens) {
-                if let Some(index) = pen.table_index() {
-                    live[index as usize] = true;
-                }
-            }
-            let remap = self.pens.retain(&live);
-            for pen in self.next.pens.iter_mut().chain(&mut self.shown.pens) {
-                if let Some(index) = pen.table_index() {
-                    *pen = Pen::from_table_index(remap[index as usize]);
-                }
-            }
-        }
-        if self.clusters.len() > budget {
-            let mut live = vec![false; self.clusters.len()];
-            for glyph in self.next.glyphs.iter().chain(&self.shown.glyphs) {
-                if let Some(index) = glyph.cluster_index().filter(|_| *glyph != Glyph::UNKNOWN) {
-                    live[index as usize] = true;
-                }
-            }
-            let remap = self.clusters.retain(&live);
-            for glyph in self.next.glyphs.iter_mut().chain(&mut self.shown.glyphs) {
-                if let Some(index) = glyph.cluster_index().filter(|_| *glyph != Glyph::UNKNOWN) {
-                    *glyph = Glyph::cluster(remap[index as usize], glyph.width());
-                }
+    /// Drop the pen-table entries and clusters that neither frame uses.
+    ///
+    /// The tables keep every styled pen and cluster they hand out, so pens
+    /// and glyphs stay valid for the life of the canvas. In a long session
+    /// that draws many links, underline colors, or clusters it does not
+    /// reuse, call this now and then to free them. Afterward, a pen or
+    /// cluster glyph made before the call that the frames do not hold is
+    /// invalid: make it again. An invalid pen draws with the default look,
+    /// and an invalid cluster glyph draws a replacement character in the
+    /// columns it claims.
+    pub fn compact(&mut self) {
+        let old_name = self.pens.name();
+        let mut live = vec![false; self.pens.len()];
+        for &pen in self
+            .next
+            .pens
+            .iter()
+            .chain(&self.shown.pens)
+            .chain([&self.wire])
+        {
+            if self.pens.owns(pen) {
+                live[pen.table_index().unwrap_or_default() as usize] = true;
             }
         }
+        let remap = self.pens.retain(&live);
+        let pens = &self.pens;
+        let renumber = |pen: &mut Pen| {
+            if let Some(index) = pen.table_index().filter(|_| pen.table() == old_name)
+                && let Some(&new) = remap.get(index as usize)
+            {
+                *pen = pens.pen_at(new);
+            }
+        };
+        self.next.pens.iter_mut().for_each(renumber);
+        self.shown.pens.iter_mut().for_each(renumber);
+        renumber(&mut self.wire);
+
+        // Cluster glyphs by cell, with the pool slot each holds; slots are
+        // read before `retain` moves the pool's indices.
+        let clusters = &self.clusters;
+        let mut live = vec![false; clusters.len()];
+        let mut held = Vec::new();
+        for (at, glyph) in self
+            .next
+            .glyphs
+            .iter()
+            .chain(&self.shown.glyphs)
+            .enumerate()
+        {
+            if let Some(slot) = glyph
+                .cluster_index()
+                .filter(|_| *glyph != Glyph::UNKNOWN)
+                .and_then(|index| clusters.slot(index))
+            {
+                live[slot] = true;
+                held.push((at, slot));
+            }
+        }
+        let cells = self.next.glyphs.len();
+        let remap = self.clusters.retain(&live);
+        for (at, slot) in held {
+            let glyph = if at < cells {
+                &mut self.next.glyphs[at]
+            } else {
+                &mut self.shown.glyphs[at - cells]
+            };
+            *glyph = Glyph::cluster(remap[slot], glyph.width());
+        }
+        self.reduced.clear();
     }
 }
 

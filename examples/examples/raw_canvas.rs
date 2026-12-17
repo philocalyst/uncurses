@@ -7,7 +7,8 @@
 //! and the status digits that moved.
 //!
 //! Setup and teardown use typed sequences from [`uncurses::ansi`], gathered
-//! into one write each with [`Sink::emit`].
+//! into one write each with [`Sink::emit`]. A guard writes the teardown on
+//! every exit, including a panic.
 //!
 //! Run with `cargo run --example raw_canvas`. It runs for a few seconds and
 //! needs no raw mode.
@@ -20,36 +21,44 @@ use uncurses::ansi::emit::Sink;
 use uncurses::ansi::mode::{Mode, ResetModes, SetModes};
 use uncurses::color::Color;
 use uncurses::raw::{Canvas, Glyph, Pen};
-use uncurses::renderer::Optimizations;
 use uncurses::style::Style;
 use uncurses::terminal::Terminal;
 
 const FRAMES: u32 = 240;
 
+/// Leaves the alt screen and shows the cursor when dropped.
+struct Restore;
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let mut teardown = Vec::new();
+        teardown.emit((
+            SetModes(&[Mode::CURSOR_VISIBLE]),
+            ResetModes(&[Mode::ALT_SCREEN_SAVE_CURSOR]),
+        ));
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&teardown).and_then(|()| out.flush());
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let size = Terminal::stdio().get_window_size().unwrap_or_default();
     let (width, height) = (size.col.max(20), size.row.max(8));
-    let mut out = std::io::stdout().lock();
+    let mut out = std::io::stdout();
 
     let mut setup = Vec::new();
-    setup.emit(SetModes(&[Mode::ALT_SCREEN_SAVE_CURSOR]));
-    setup.emit(ResetModes(&[Mode::CURSOR_VISIBLE]));
+    setup.emit((
+        SetModes(&[Mode::ALT_SCREEN_SAVE_CURSOR]),
+        ResetModes(&[Mode::CURSOR_VISIBLE]),
+    ));
     out.write_all(&setup)?;
+    let _restore = Restore;
 
-    let result = run(&mut out, width, height);
-
-    let mut teardown = Vec::new();
-    teardown.emit(SetModes(&[Mode::CURSOR_VISIBLE]));
-    teardown.emit(ResetModes(&[Mode::ALT_SCREEN_SAVE_CURSOR]));
-    out.write_all(&teardown)?;
-    out.flush()?;
-    result
+    run(&mut out, width, height)
 }
 
 fn run(out: &mut impl Write, width: u16, height: u16) -> std::io::Result<()> {
     let mut canvas = Canvas::new(width, height);
-    // Without raw mode the terminal driver turns a line feed into CR LF.
-    canvas.set_optimizations(Optimizations::default() | Optimizations::ONLCR);
     let plasma_rows = height / 2;
     let log_rows = height - plasma_rows - 1;
     let log_pen = canvas.pen(&Style::new().fg(Color::BrightBlack));

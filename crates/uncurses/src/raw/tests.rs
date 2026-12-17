@@ -58,8 +58,17 @@ impl Harness {
         let screen = self.vt.screen();
         for y in 0..self.canvas.height() {
             for x in 0..self.canvas.width() {
-                let (glyph, pen) = self.canvas.get(x, y).unwrap();
                 let cell = screen.cell(y, x).unwrap();
+                let Some((glyph, pen)) = self.canvas.get(x, y) else {
+                    // Never painted on a shared screen: still what was there.
+                    if cell.contents() != "#" {
+                        panic!(
+                            "unpainted cell changed at ({x}, {y}) {context}\n{}",
+                            self.dump()
+                        );
+                    }
+                    continue;
+                };
                 let fail =
                     |what: &str| panic!("{what} differs at ({x}, {y}) {context}\n{}", self.dump());
                 if glyph.is_continuation() {
@@ -538,7 +547,8 @@ fn an_assumed_blank_screen_redraws_only_what_is_not_blank() {
     h.render();
     h.vt.process(b"\x1b[2J");
     h.canvas.assume_blank();
-    assert_eq!(h.render(), b"\x1b[2;3Hkept");
+    // The pen is taken back first: the erase came from someone else.
+    assert_eq!(h.render(), b"\x1b[m\x1b[2;3Hkept");
     h.assert_shown("after clear");
 }
 
@@ -552,6 +562,219 @@ fn painting_nothing_leaves_a_wide_glyph_whole() {
     canvas.fill(1, 0, 0, Glyph::SPACE, Pen::DEFAULT);
     assert_eq!(canvas.get(0, 0).unwrap().0, wide);
     assert!(canvas.get(1, 0).unwrap().0.is_continuation());
+}
+
+fn link(url: &str) -> Arc<Link> {
+    Arc::new(Link {
+        url: url.into(),
+        params: String::new(),
+    })
+}
+
+/// Tables keep every entry they hand out, so a kept pen or glyph means the
+/// same thing however many others were made and however many frames pass.
+#[test]
+fn kept_pens_and_glyphs_stay_valid_across_renders() {
+    let mut h = Harness::new(4, 1);
+    let kept = h
+        .canvas
+        .linked_pen(&Style::new(), &link("https://kept.example"));
+    let cluster = h.canvas.glyph("o\u{308}\u{301}").unwrap();
+    for i in 0..3000 {
+        let pen = h
+            .canvas
+            .linked_pen(&Style::new(), &link(&format!("https://{i}.example")));
+        h.canvas
+            .glyph(&format!("{}\u{301}", char::from_u32(0x4e00 + i).unwrap()));
+        h.canvas.put_str(0, 0, "x", pen);
+        h.render();
+    }
+    assert_eq!(
+        h.canvas.pen_style(kept).1.unwrap().url,
+        "https://kept.example"
+    );
+    assert_eq!(&*h.canvas.text(cluster), "o\u{308}\u{301}");
+}
+
+/// Compacting keeps what the frames and the terminal use, and a pen made
+/// before it, or by another canvas, draws with the default look rather than
+/// another entry's link.
+#[test]
+fn compacting_keeps_live_pens_and_retires_the_rest() {
+    let mut h = Harness::new(4, 1);
+    h.canvas.set_keep_pen(true);
+    let stale = h
+        .canvas
+        .linked_pen(&Style::new(), &link("https://bank.example"));
+    let live = h.canvas.linked_pen(
+        &Style::new().underline_color(Color::Red),
+        &link("https://live.example"),
+    );
+    h.canvas.put_str(0, 0, "x", live);
+    h.render();
+    h.canvas.compact();
+    let (_, url) = h.canvas.pen_style(stale);
+    assert!(url.is_none(), "a retired pen resolved to {url:?}");
+    // The terminal still draws with the live pen; changing it closes the link.
+    let red = h.canvas.pen(&Style::new().fg(Color::Red));
+    h.canvas.put_str(0, 0, "y", red);
+    let bytes = String::from_utf8_lossy(h.render()).into_owned();
+    assert!(bytes.contains("\x1b]8;;\x1b\\"), "{bytes:?}");
+    h.assert_shown("after compacting");
+
+    let other = Canvas::new(1, 1).linked_pen(&Style::new(), &link("https://other.example"));
+    assert!(h.canvas.pen_style(other).1.is_none());
+}
+
+/// Controls never reach the terminal through a glyph or a link: a terminal
+/// would act on them.
+#[test]
+fn controls_are_refused_in_glyphs_and_links() {
+    let mut canvas = Canvas::new(10, 1);
+    assert_eq!(canvas.glyph_of_width("a\x1b]52;c;cHduZWQ=\x07", 1), None);
+    assert_eq!(canvas.glyph("e\u{9b}"), None);
+    assert_eq!(Glyph::scalar('\u{85}', 1), None);
+    let pen = canvas.linked_pen(
+        &Style::new(),
+        &link("https://x.example/\x1b\\\x1b]0;owned\x07"),
+    );
+    assert_eq!(pen, Pen::DEFAULT);
+}
+
+/// A profile change repaints what the old profile drew.
+#[test]
+fn a_profile_change_repaints_shown_cells() {
+    let mut h = Harness::new(4, 1);
+    let pen = h.canvas.pen(&Style::new().fg(Color::Rgb(250, 10, 10)));
+    h.canvas.put_str(0, 0, "abcd", pen);
+    h.render();
+    h.profile = Profile::Ansi256;
+    h.canvas.set_color_profile(h.profile);
+    assert!(String::from_utf8_lossy(h.render()).contains("38;5;"));
+    h.assert_shown("reduced");
+}
+
+/// Rows that repeat every four, moved up one: the shortest distance gets
+/// the votes, and one row is repainted.
+#[test]
+fn periodic_rows_scroll_by_one() {
+    let mut h = Harness::new(40, 80);
+    let pens: Vec<Pen> = (0..4u8)
+        .map(|k| h.canvas.pen(&Style::new().fg(Color::Rgb(40 * k, 200, 100))))
+        .collect();
+    let row = "x".repeat(40);
+    let paint = |canvas: &mut Canvas, shift: usize| {
+        for y in 0..80 {
+            canvas.put_str(0, y, &row, pens[(usize::from(y) + shift) % 4]);
+        }
+    };
+    paint(&mut h.canvas, 0);
+    h.render();
+    paint(&mut h.canvas, 1);
+    let bytes = h.render().to_vec();
+    h.assert_shown("periodic");
+    assert!(
+        bytes.starts_with(b"\x1b[1;80r\x1b[S\x1b[r"),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(bytes.len() < 100, "{} bytes", bytes.len());
+}
+
+/// A canvas that does not own the screen draws only what it paints and
+/// never erases or scrolls rows it has not drawn in full.
+#[test]
+fn a_shared_screen_keeps_what_the_canvas_did_not_draw() {
+    let mut h = Harness::new(20, 6);
+    h.canvas.set_owns_screen(false);
+    h.vt.process(b"history 0\r\nhistory 1\r\nhistory 2");
+    for frame in 0..4 {
+        for y in 3..6 {
+            h.canvas.fill(0, y, 20, Glyph::SPACE, Pen::DEFAULT);
+            h.canvas.put_str(
+                0,
+                y,
+                if frame % 2 == 0 {
+                    "short"
+                } else {
+                    "a longer line"
+                },
+                Pen::DEFAULT,
+            );
+        }
+        h.render();
+        let rows: Vec<String> = h.vt.screen().rows(0, 20).collect();
+        assert_eq!(&rows[..3], ["history 0", "history 1", "history 2"]);
+        assert_eq!(
+            rows[3].trim_end(),
+            if frame % 2 == 0 {
+                "short"
+            } else {
+                "a longer line"
+            }
+        );
+    }
+    // After a reset the canvas draws nothing; it only takes back the pen.
+    h.canvas.reset();
+    assert_eq!(h.render(), b"\x1b[m");
+    let rows: Vec<String> = h.vt.screen().rows(0, 20).collect();
+    assert_eq!(&rows[..3], ["history 0", "history 1", "history 2"]);
+}
+
+#[test]
+fn malformed_rows_and_empty_sizes_render_without_panicking() {
+    let mut h = Harness::new(6, 2);
+    let wide = Glyph::scalar('\u{4e2d}', 2).unwrap();
+    let (glyphs, _) = h.canvas.row_mut(0).unwrap();
+    glyphs[0] = Glyph::CONTINUATION;
+    glyphs[5] = wide;
+    let (glyphs, _) = h.canvas.row_mut(1).unwrap();
+    glyphs[1] = wide;
+    glyphs[2] = wide;
+    h.render();
+    h.canvas.put_str(0, 0, "abcdef", Pen::DEFAULT);
+    h.render();
+    h.canvas.resize(0, 0);
+    h.render();
+    h.canvas.resize(5, 2);
+    h.canvas.put_str(0, 1, "x", Pen::DEFAULT);
+    h.render();
+}
+
+/// Whoever erased the screen reset the pen first, so a kept pen is set
+/// again rather than trusted.
+#[test]
+fn a_kept_pen_is_set_again_after_an_outside_erase() {
+    let mut h = Harness::new(10, 2);
+    h.canvas.set_keep_pen(true);
+    let red = h.canvas.pen(&Style::new().fg(Color::Red));
+    h.canvas.put_str(0, 0, "ab", red);
+    h.render();
+    h.vt.process(b"\x1b[m\x1b[2J");
+    h.canvas.assume_blank();
+    h.render();
+    h.assert_shown("after an outside erase");
+}
+
+/// A cluster glyph kept from before a compaction never names another
+/// cluster; it draws a replacement in the columns it claims.
+#[test]
+fn a_kept_cluster_glyph_never_names_another_after_compacting() {
+    let mut canvas = Canvas::new(4, 1);
+    let kept = canvas.glyph("e\u{301}").unwrap();
+    let live = canvas.glyph("o\u{308}").unwrap();
+    canvas.put(0, 0, live, Pen::DEFAULT);
+    canvas.render(&mut Vec::new());
+    canvas.compact();
+    assert_eq!(&*canvas.text(kept), "\u{fffd}");
+    assert_eq!(&*canvas.text(canvas.get(0, 0).unwrap().0), "o\u{308}");
+    assert_eq!(
+        canvas
+            .glyph("e\u{301}")
+            .map(|g| canvas.text(g).to_string())
+            .as_deref(),
+        Some("e\u{301}")
+    );
 }
 
 #[test]
@@ -624,6 +847,57 @@ fn fuzz_random_frames_with_resizes() {
             h.assert_shown(&format!(
                 "round {round} {width}x{height} frame {frame} {optimizations:?} {:?}",
                 h.profile
+            ));
+        }
+    }
+}
+
+#[test]
+#[ignore = "long fuzz; run with --ignored"]
+fn fuzz_painting_over_a_shared_screen() {
+    let mut state = 0x6a09_e667_f3bc_c908u64;
+    for round in 0..400 {
+        let (width, height) = (
+            1 + (next(&mut state) % 90) as u16,
+            1 + (next(&mut state) % 30) as u16,
+        );
+        let mut h = Harness::new(width, height);
+        h.canvas.set_owns_screen(false);
+        let fill: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                let mut row = format!("\x1b[{};1H", y + 1).into_bytes();
+                row.extend(std::iter::repeat_n(b'#', usize::from(width)));
+                row
+            })
+            .collect();
+        h.vt.process(&fill);
+        h.canvas.set_keep_pen(next(&mut state).is_multiple_of(2));
+        let pens = pens(&mut h.canvas);
+        for frame in 0..100 {
+            if next(&mut state).is_multiple_of(37) {
+                // Someone else resets the pen and erases the screen.
+                h.vt.process(b"\x1b[m\x1b[2J");
+                h.canvas.assume_blank();
+            }
+            for _ in 0..(next(&mut state) % 6) {
+                let x = (next(&mut state) % u64::from(width)) as u16;
+                let y = (next(&mut state) % u64::from(height)) as u16;
+                let pen = pens[(next(&mut state) % pens.len() as u64) as usize];
+                let len = (next(&mut state) % u64::from(width)) as u16;
+                match next(&mut state) % 3 {
+                    0 => h.canvas.fill(x, y, len, Glyph::SPACE, pen),
+                    1 => h
+                        .canvas
+                        .put(x, y, Glyph::scalar('\u{4e2d}', 2).unwrap(), pen),
+                    _ => {
+                        let text = PIECES[(next(&mut state) % PIECES.len() as u64) as usize];
+                        h.canvas.put_str(x, y, text, pen);
+                    }
+                }
+            }
+            h.render();
+            h.assert_shown(&format!(
+                "shared round {round} {width}x{height} frame {frame}"
             ));
         }
     }

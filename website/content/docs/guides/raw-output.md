@@ -97,18 +97,27 @@ first render erases the screen. A render ends with the default pen, so output
 written afterward is unstyled; call `set_keep_pen(true)` when only the canvas
 writes to the terminal.
 
+A canvas owns the screen by default. To draw below a shell prompt or in part
+of the window, call `set_owns_screen(false)`: the canvas then draws only what
+you paint and erases or scrolls only rows it has drawn in full.
+
 Tell the canvas what the terminal can do:
 
-- `set_optimizations` lists the sequences it may use. Add
-  `Optimizations::ONLCR` when the terminal is not in raw mode, because the
-  terminal driver then turns a line feed into a carriage return and a line
-  feed. Add `Optimizations::BS` when backspace moves the cursor left.
+- `set_optimizations` lists the sequences it may use. The default includes
+  `Optimizations::ONLCR`, which assumes the terminal driver turns a line feed
+  into a carriage return and a line feed. In raw mode, leave it out so short
+  moves down can use a line feed. Add `Optimizations::BS` when backspace moves
+  the cursor left.
 - `set_color_profile` reduces colors for terminals with fewer of them.
 - `set_width_policy` measures text the way the terminal does.
 
 To show a caret after rendering, call `place_cursor`, which moves from where
 rendering left the cursor with the shortest sequence. If something else writes
 to the terminal, call `forget_cursor`, or `invalidate` to repaint everything.
+
+Pens and glyphs stay valid for the life of the canvas. A long session that
+makes many links, underline colors, or clusters can call `compact` to free the
+ones no frame uses, and then makes again any it kept.
 
 ## Keeping the terminal clean
 

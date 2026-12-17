@@ -59,6 +59,10 @@ pub(crate) struct Scratch {
     pub shown_rows: Vec<(u64, u16)>,
     /// Votes per scroll distance.
     pub votes: Vec<u32>,
+    /// The bytes repainting each row would take, once computed this frame.
+    pub repaint: Vec<u32>,
+    /// A blank row's glyph and pen words, for comparing whole rows.
+    pub blank: (Vec<u32>, Vec<u64>),
 }
 
 /// Columns of a row written since the last render, as a half-open range.
@@ -139,10 +143,16 @@ pub struct Canvas {
     pub(crate) cursor: Cursor,
     /// The pen the terminal draws with.
     pub(crate) wire: Pen,
+    /// Someone else wrote to the terminal, so its pen may not be `wire`.
+    pub(crate) wire_unknown: bool,
     /// The next render starts by erasing the screen.
     pub(crate) erase: bool,
+    /// The canvas owns the whole screen and may erase and scroll any of it.
+    pub(crate) owns_screen: bool,
     /// Some row was painted since the last render.
     pub(crate) painted: bool,
+    /// Some column was painted since the canvas was made or reset.
+    pub(crate) painted_ever: bool,
     /// The terminal's pen carries over from one render to the next.
     pub(crate) keep_pen: bool,
     /// Inline pens as the color profile reduces them, by hash.
@@ -151,10 +161,12 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// A blank canvas of `width` columns and `height` rows.
+    /// A blank canvas of `width` columns and `height` rows that owns the
+    /// screen.
     ///
     /// The first render erases the screen, so the shown frame starts out
-    /// known to be blank.
+    /// known to be blank. To draw over a screen the canvas shares, such as
+    /// below a shell prompt, see [`set_owns_screen`](Self::set_owns_screen).
     pub fn new(width: u16, height: u16) -> Self {
         let cells = usize::from(width) * usize::from(height);
         Self {
@@ -167,12 +179,15 @@ impl Canvas {
             clusters: Clusters::default(),
             policy: WidthPolicy::default(),
             profile: Profile::TrueColor,
-            optimizations: Optimizations::default(),
+            optimizations: Optimizations::default() | Optimizations::ONLCR,
             autowrap: true,
             cursor: Cursor::Unknown,
             wire: Pen::DEFAULT,
+            wire_unknown: false,
             erase: true,
+            owns_screen: true,
             painted: false,
+            painted_ever: false,
             keep_pen: false,
             reduced: Vec::new(),
             scratch: Scratch::default(),
@@ -194,10 +209,14 @@ impl Canvas {
         self.policy = policy;
     }
 
-    /// Set the color profile colors are reduced to on output.
+    /// Set the color profile colors are reduced to on output. A change
+    /// repaints what the old profile drew.
     pub fn set_color_profile(&mut self, profile: Profile) {
-        self.profile = profile;
-        self.reduced.clear();
+        if profile != self.profile {
+            self.profile = profile;
+            self.reduced.clear();
+            self.forget_shown();
+        }
     }
 
     /// Set whether the terminal's pen carries over from one render to the
@@ -211,10 +230,33 @@ impl Canvas {
         self.keep_pen = keep;
     }
 
+    /// Set whether the canvas owns the whole screen. On by default.
+    ///
+    /// A canvas that owns the screen erases it before its first frame and
+    /// after [`invalidate`](Self::invalidate), and may erase and scroll any
+    /// row. One that does not starts from a screen it does not know, draws
+    /// only what is painted, and erases or scrolls only rows it has drawn in
+    /// full, so content around it, such as a shell's history, survives.
+    pub fn set_owns_screen(&mut self, owns: bool) {
+        self.owns_screen = owns;
+        self.erase &= owns;
+        if !owns && !self.painted_ever {
+            // Nothing is painted yet, so nothing is the canvas's to draw.
+            self.next.glyphs.fill(Glyph::UNKNOWN);
+        }
+    }
+
     /// Set the sequences the terminal supports beyond cursor addressing.
     ///
-    /// The canvas uses [`BCE`](Optimizations::BCE) to erase a colored
-    /// tail of a row and [`CHA`](Optimizations::CHA) to move within one.
+    /// The canvas uses [`BCE`](Optimizations::BCE) to erase a colored tail
+    /// of a row, [`ECH`](Optimizations::ECH) to erase blanks inside one,
+    /// [`CHA`](Optimizations::CHA) to move within one,
+    /// [`CSR`](Optimizations::CSR) and [`SU_SD`](Optimizations::SU_SD) to
+    /// scroll, and [`BS`](Optimizations::BS) to step back. The default is
+    /// [`Optimizations::default`] with [`ONLCR`](Optimizations::ONLCR), which
+    /// keeps line feeds for moves to the first column; in raw mode, where a
+    /// line feed keeps the column, leave `ONLCR` out so short moves down use
+    /// it.
     pub fn set_optimizations(&mut self, optimizations: Optimizations) {
         self.optimizations = optimizations;
     }
@@ -239,7 +281,9 @@ impl Canvas {
         resized.optimizations = self.optimizations;
         resized.autowrap = self.autowrap;
         resized.keep_pen = self.keep_pen;
-        // The tables keep their entries so pens stay valid.
+        resized.set_owns_screen(self.owns_screen);
+        resized.painted_ever = self.painted_ever;
+        // The tables keep their entries, so pens and glyphs stay valid.
         resized.pens = std::mem::take(&mut self.pens);
         resized.clusters = std::mem::take(&mut self.clusters);
         let (copy_w, copy_h) = (width.min(self.width), height.min(self.height));
@@ -263,12 +307,36 @@ impl Canvas {
         *self = resized;
     }
 
-    /// Forget what the terminal shows. The next render erases the screen
-    /// and repaints everything, as after the terminal was cleared or written
-    /// to by someone else.
+    /// Forget what the terminal shows, as after it was written to by someone
+    /// else. The next render repaints everything, erasing the screen first
+    /// when the canvas owns it.
     pub fn invalidate(&mut self) {
-        self.erase = true;
+        self.erase = self.owns_screen;
         self.cursor = Cursor::Unknown;
+        self.wire_unknown = true;
+        self.forget_shown();
+    }
+
+    /// Forget both frames: what was painted and what the terminal shows, as
+    /// after the terminal moved content under the canvas.
+    ///
+    /// A canvas that owns the screen starts over from a blank frame and
+    /// erases the screen on the next render. One that does not draws nothing
+    /// until painted again, and leaves what the terminal shows alone.
+    pub fn reset(&mut self) {
+        let glyph = if self.owns_screen {
+            Glyph::SPACE
+        } else {
+            Glyph::UNKNOWN
+        };
+        self.next.glyphs.fill(glyph);
+        self.next.pens.fill(Pen::DEFAULT);
+        self.painted_ever = false;
+        self.invalidate();
+    }
+
+    /// Treat every column as unknown, so the next render draws all of them.
+    fn forget_shown(&mut self) {
         self.shown.glyphs.fill(Glyph::UNKNOWN);
         self.damage.fill(Span {
             lo: 0,
@@ -281,8 +349,15 @@ impl Canvas {
     /// by `CSI 2 J`, so everything shown is blank. Painted columns that are
     /// not blank are drawn again by the next render.
     pub fn assume_blank(&mut self) {
+        // Columns never painted are blank on the screen now.
+        for glyph in &mut self.next.glyphs {
+            if *glyph == Glyph::UNKNOWN {
+                *glyph = Glyph::SPACE;
+            }
+        }
         self.erase = false;
         self.cursor = Cursor::Unknown;
+        self.wire_unknown = true;
         self.shown.glyphs.fill(Glyph::SPACE);
         self.shown.pens.fill(Pen::DEFAULT);
         self.damage.fill(Span {
@@ -290,6 +365,12 @@ impl Canvas {
             hi: self.width,
         });
         self.painted = true;
+    }
+
+    /// How many styled pens and clusters the canvas's tables hold, which
+    /// [`compact`](Self::compact) brings back down to what the frames use.
+    pub fn interned(&self) -> usize {
+        self.pens.len() + self.clusters.len()
     }
 
     /// The pen that draws `style`.
@@ -301,6 +382,10 @@ impl Canvas {
     }
 
     /// The pen that draws `style` and links to `link`.
+    ///
+    /// A link with an empty URL, or with a control character in its URL or
+    /// parameters, is left out: the control would end the OSC 8 sequence
+    /// and reach the terminal as one of its own.
     pub fn linked_pen(&mut self, style: &Style, link: &Arc<Link>) -> Pen {
         self.pens.pen(style, Some(link))
     }
@@ -312,8 +397,8 @@ impl Canvas {
 
     /// The glyph for one grapheme cluster, measured with the width policy.
     ///
-    /// Returns `None` for a cluster that takes no columns, such as a control
-    /// or a lone combining mark.
+    /// Returns `None` for a cluster that takes no columns, such as a lone
+    /// combining mark, and for one that holds a control character.
     pub fn glyph(&mut self, cluster: &str) -> Option<Glyph> {
         let width = self
             .policy
@@ -323,11 +408,14 @@ impl Canvas {
     }
 
     /// The glyph for one grapheme cluster that takes `width` columns, as
-    /// measured elsewhere, such as by a layout engine that placed it.
+    /// measured elsewhere, such as by a layout engine that placed it. A width
+    /// above [`Glyph::MAX_WIDTH`] is held as that width.
     ///
-    /// Returns `None` for a width of zero or an empty cluster.
+    /// Returns `None` for a width of zero, an empty cluster, and a cluster
+    /// that holds a control character, which a terminal would act on rather
+    /// than draw.
     pub fn glyph_of_width(&mut self, cluster: &str, width: u8) -> Option<Glyph> {
-        if width == 0 {
+        if width == 0 || cluster.chars().any(char::is_control) {
             return None;
         }
         let mut chars = cluster.chars();
@@ -352,10 +440,12 @@ impl Canvas {
         }
     }
 
-    /// The glyph and pen at a column of the frame being painted.
+    /// The glyph and pen at a column of the frame being painted: `None`
+    /// outside the canvas, and for a column never painted on a canvas that
+    /// does not own the screen.
     pub fn get(&self, x: u16, y: u16) -> Option<(Glyph, Pen)> {
         let i = self.index(x, y)?;
-        Some((self.next.glyphs[i], self.next.pens[i]))
+        (self.next.glyphs[i] != Glyph::UNKNOWN).then(|| (self.next.glyphs[i], self.next.pens[i]))
     }
 
     #[inline(always)]
@@ -373,6 +463,7 @@ impl Canvas {
             hi: self.width,
         });
         self.painted = true;
+        self.painted_ever = true;
     }
 
     /// Paint columns `x..x + len` of row `y` with `glyph` and `pen`,
@@ -523,6 +614,7 @@ impl Canvas {
         if lo < hi {
             self.damage[usize::from(y)].add(lo as u16, hi as u16);
             self.painted = true;
+            self.painted_ever = true;
         }
     }
 
