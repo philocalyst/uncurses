@@ -63,8 +63,20 @@ pub(crate) struct Scratch {
     pub votes: Vec<u32>,
     /// The hash of each row: shown, and painted for the changed rows.
     pub hashes: Vec<(u64, u64)>,
+    /// Which rows' shown hashes still hold: a row keeps its hash from one
+    /// frame to the next until something writes to it.
+    pub hashed: Vec<bool>,
     /// The bytes repainting each row would take, once computed this frame.
     pub repaint: Vec<u32>,
+}
+
+impl Scratch {
+    /// Forget the shown hashes of rows `rows`, which were written to.
+    #[inline]
+    pub fn forget_hashes(&mut self, rows: std::ops::Range<usize>) {
+        let end = rows.end.min(self.hashed.len());
+        self.hashed[rows.start.min(end)..end].fill(false);
+    }
 }
 
 /// Columns of a row written since the last render, as a half-open range.
@@ -355,6 +367,7 @@ impl Canvas {
 
     /// Treat every column as unknown, so the next render draws all of them.
     fn forget_shown(&mut self) {
+        self.scratch.hashed.clear();
         self.term.forget_shown();
         self.damage.fill(Span {
             lo: 0,
@@ -382,6 +395,7 @@ impl Canvas {
     /// Whoever erased the screen may also have moved the cursor and changed
     /// the pen, so the canvas forgets both.
     pub fn assume_blank(&mut self) {
+        self.scratch.hashed.clear();
         // Columns never painted are blank on the screen now.
         for glyph in &mut self.next.glyphs {
             if *glyph == Glyph::UNKNOWN {
@@ -879,14 +893,36 @@ fn breaks_both_sides(c: char) -> bool {
 }
 
 /// Store printable ASCII bytes as glyphs, one zero-extended byte each, and
-/// their pens: `blank` for a space and `pen` for the rest. Both are
-/// branch-free maps, which compile to vector code.
+/// their pens: `blank` for a space and `pen` for the rest.
+///
+/// The glyphs are a widening copy and, when a blank looks like the pen, the
+/// pens a fill, both vector code. Otherwise every 64 bytes are a fill with
+/// the spaces then patched from a mask, as text is mostly not spaces, and
+/// the bytes after the last 64 a select each.
 #[inline]
 fn paint_ascii(bytes: &[u8], glyphs: &mut [Glyph], pens: &mut [Pen], pen: Pen, blank: Pen) {
     for (glyph, &b) in glyphs.iter_mut().zip(bytes) {
         *glyph = Glyph(u32::from(b));
     }
-    for (p, &b) in pens.iter_mut().zip(bytes) {
+    let pens = &mut pens[..bytes.len()];
+    if blank == pen {
+        pens.fill(pen);
+        return;
+    }
+    let (chunks, rest) = bytes.as_chunks::<64>();
+    let (head, tail) = pens.split_at_mut(64 * chunks.len());
+    for (chunk, pens) in chunks.iter().zip(head.as_chunks_mut::<64>().0) {
+        pens.fill(pen);
+        let mut spaces = 0u64;
+        for (j, &b) in chunk.iter().enumerate() {
+            spaces |= u64::from(b == b' ') << j;
+        }
+        while spaces != 0 {
+            pens[spaces.trailing_zeros() as usize] = blank;
+            spaces &= spaces - 1;
+        }
+    }
+    for (p, &b) in tail.iter_mut().zip(rest) {
         *p = if b == b' ' { blank } else { pen };
     }
 }

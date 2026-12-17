@@ -66,6 +66,7 @@ impl Canvas {
         };
         if erase {
             pass.term.erase_all(&mut pass.o);
+            pass.scratch.hashed.clear();
             let width = pass.term.width;
             pass.damage.fill(Span { lo: 0, hi: width });
         }
@@ -96,6 +97,8 @@ impl Canvas {
     /// and an invalid cluster glyph draws a replacement character in the
     /// columns it claims.
     pub fn compact(&mut self) {
+        // Pens may be renumbered, which changes what shown rows hash to.
+        self.scratch.hashed.clear();
         let old_name = self.pens.name();
         let shown = &mut self.term.shown;
         let mut live = vec![false; self.pens.len()];
@@ -192,7 +195,7 @@ impl Pass<'_> {
         let w = self.w();
         let pen = *self.next.pens.get(y * w)?;
         let row = Cells::of(self.next, y * w..(y + 1) * w);
-        (row.leading(Glyph::SPACE.0, pen.0) == w).then_some(pen)
+        row.all_are(Glyph::SPACE.0, pen.0).then_some(pen)
     }
 
     /// Erase the rows at the bottom that became blanks of one erasable look
@@ -219,6 +222,7 @@ impl Pass<'_> {
             return;
         }
         self.term.erase_below(&mut self.o, top as u16, blank);
+        self.scratch.forget_hashes(top..h);
         self.scratch.changed[top..].fill(false);
     }
 
@@ -237,6 +241,8 @@ impl Pass<'_> {
     }
 
     fn render_row(&mut self, y: u16, span: Span) {
+        self.scratch
+            .forget_hashes(usize::from(y)..usize::from(y) + 1);
         let w = self.w();
         let row = usize::from(y) * w;
         // Widen the span to whole glyphs of both frames: a glyph is drawn,
@@ -249,15 +255,20 @@ impl Pass<'_> {
         while hi < w && self.straddles(row, hi) {
             hi += 1;
         }
+        // The first change, where a shift would act and drawing starts.
+        let first = first_difference(self.next, &self.term.shown, row + lo, row + hi) - row;
+        if first >= hi {
+            return;
+        }
         // Columns known to match, which the search for changes skips.
         let mut clean = 0..0;
-        if let Some(lined_up) = self.shift_row(y, lo, hi) {
+        if let Some(lined_up) = self.shift_row(y, first, hi) {
             // The shift moved everything right of its column.
             (hi, clean) = (w, lined_up);
         }
         let tail = self.blank_tail(row);
 
-        let mut x = lo;
+        let mut x = first;
         loop {
             x = self.next_change(row, x, hi, &clean);
             if x >= hi {
@@ -309,9 +320,15 @@ impl Pass<'_> {
                 if x >= hi {
                     return x;
                 }
-                let end = first_unchanged(self.next, &self.term.shown, row + x, row + hi) - row;
+                let mut end = first_unchanged(self.next, &self.term.shown, row + x, row + hi) - row;
                 if end == x {
                     break;
+                }
+                // A continuation goes with the glyph before it, so changed
+                // wide glyphs whose continuations did not change are one run.
+                while end < hi && self.next.glyphs[row + end].is_continuation() {
+                    end =
+                        first_unchanged(self.next, &self.term.shown, row + end + 1, row + hi) - row;
                 }
                 x = self.draw_changed(row, x, end, hi, y, tail);
             }
@@ -327,9 +344,9 @@ impl Pass<'_> {
         }
     }
 
-    /// Draw the changed columns `x..end`, every one of which differs, and
-    /// return the column after the last one drawn, which an erase may carry
-    /// past `end` up to `hi`.
+    /// Draw the changed columns `x..end`, every one of which differs but
+    /// for continuations of changed glyphs, and return the column after the
+    /// last one drawn, which an erase may carry past `end` up to `hi`.
     fn draw_changed(
         &mut self,
         row: usize,
@@ -361,31 +378,46 @@ impl Pass<'_> {
                 while n > 0 && x + n < w && self.term.shown.glyphs[i + n].is_continuation() {
                     n -= 1;
                 }
-                // Erasing leaves the cursor in place, so what follows needs
-                // a move past the blanks. It pays against drawing what
-                // changed among them, not all of them.
-                let follow = if x + n < hi {
-                    self.term
-                        .caps
-                        .moves
-                        .horizontal(x as u16, (x + n) as u16, self.term.width)
-                        .0
-                } else {
-                    0
-                };
-                let erase = Ech::new(n as u16).map_or(usize::MAX, Ech::encoded_len) + follow;
-                let mut draw = change_cost(self.next, &self.term.shown, i..i + n, MOVE, erase);
-                if self.term.caps.has(Optimizations::REP) && n >= MIN_REPEAT && x + n < w {
-                    // A blank and a repeat of it, as printing writes them.
-                    draw = draw.min(1 + Rep::new(n as u16 - 1).map_or(0, Rep::encoded_len));
-                }
-                if erase < draw && self.term.known(i..i + n) {
-                    self.term.erase_chars(&mut self.o, x, y, n, pen);
-                    x += n;
-                    continue;
+                // Drawing takes at most a byte a blank, so only blanks
+                // that outnumber the bytes of their erase are worth pricing.
+                let ech = Ech::new(n as u16).map_or(usize::MAX, Ech::encoded_len);
+                if n > ech {
+                    // Erasing leaves the cursor in place, so what follows
+                    // needs a move past the blanks. It pays against drawing
+                    // what changed among them, not all of them.
+                    let follow = if x + n < hi {
+                        self.term
+                            .caps
+                            .moves
+                            .horizontal(x as u16, (x + n) as u16, self.term.width)
+                            .0
+                    } else {
+                        0
+                    };
+                    let erase = ech + follow;
+                    let mut draw = change_cost(self.next, &self.term.shown, i..i + n, MOVE, erase);
+                    if self.term.caps.has(Optimizations::REP) && n >= MIN_REPEAT && x + n < w {
+                        // A blank and a repeat of it, as printing writes them.
+                        draw = draw.min(1 + Rep::new(n as u16 - 1).map_or(0, Rep::encoded_len));
+                    }
+                    if erase < draw && self.term.known(i..i + n) {
+                        self.term.erase_chars(&mut self.o, x, y, n, pen);
+                        x += n;
+                        continue;
+                    }
                 }
             }
-            if let Some(n) = self.styled_stretch(i, row + end) {
+            if glyph.cluster_index().is_some() {
+                // A cluster joins no run.
+                x = self.draw_one(row, x, y);
+                continue;
+            }
+            // A stretch stops where erasing the rest of the row may start.
+            let stop = match tail {
+                Some((from, _)) if x < from => end.min(from),
+                _ => end,
+            };
+            if let Some(n) = self.styled_stretch(i, row + stop) {
                 let next = self.next;
                 self.term.print_styled(
                     &mut self.o,
@@ -426,9 +458,52 @@ impl Pass<'_> {
                 x += n;
                 continue;
             }
+            if let Some(n) = self.scalar_run(i, row + end) {
+                let ink = self.ink(glyph, pen);
+                let next = self.next;
+                self.term.print_scalars(
+                    &mut self.o,
+                    x,
+                    y,
+                    &next.glyphs[i..i + n],
+                    &next.pens[i..i + n],
+                    ink,
+                );
+                x += n;
+                continue;
+            }
             x = self.draw_one(row, x, y);
         }
         x
+    }
+
+    /// How many cells from `i`, short of `end`, hold two or more scalar
+    /// glyphs other than blanks, with their continuations, in the pen of the
+    /// first: a run one move and one pen change draw.
+    #[inline]
+    fn scalar_run(&self, i: usize, end: usize) -> Option<usize> {
+        let (glyphs, pens) = (&self.next.glyphs, &self.next.pens);
+        let pen = pens[i];
+        let (mut n, mut count) = (0, 0);
+        while i + n < end {
+            let glyph = glyphs[i + n];
+            let width = usize::from(glyph.width());
+            if width == 0
+                || glyph == Glyph::SPACE
+                || glyph == Glyph::UNKNOWN
+                || glyph.cluster_index().is_some()
+                || pens[i + n] != pen
+                || i + n + width > end
+                || !glyphs[i + n + 1..i + n + width]
+                    .iter()
+                    .all(|g| g.is_continuation())
+            {
+                break;
+            }
+            n += width;
+            count += 1;
+        }
+        (count >= 2).then_some(n)
     }
 
     /// The pen to draw a cell with: the terminal's when it draws the cell,
@@ -525,10 +600,14 @@ impl Pass<'_> {
         n
     }
 
-    /// How many cells from `i`, short of `end`, are narrow scalars other
-    /// than blanks whose pen differs from the one before: a stretch that
-    /// needs a pen change at every cell. Only two or
-    /// more count, and only pens that fit in a word, the terminal's too.
+    /// How many cells from `i`, short of `end`, are narrow scalars whose
+    /// pen differs from the one before: a stretch that needs a pen change at
+    /// every cell. Only two or more count, and only pens that fit in a word,
+    /// the terminal's too.
+    ///
+    /// A blank joins only when the cell after it neither continues its run,
+    /// which an erase or a repeat may take whole, nor is a glyph whose pen
+    /// has its look, which draws the two with one pen change.
     #[inline]
     fn styled_stretch(&self, i: usize, end: usize) -> Option<usize> {
         let (glyphs, pens) = (&self.next.glyphs, &self.next.pens);
@@ -539,15 +618,18 @@ impl Pass<'_> {
             let glyph = glyphs[x];
             glyph.width() == 1
                 && glyph.cluster_index().is_none()
-                && glyph != Glyph::SPACE
                 && !pens[x].in_table()
+                && (glyph != Glyph::SPACE
+                    || x + 1 >= end
+                    || (pens[x + 1] != pens[x]
+                        && (glyphs[x + 1] == Glyph::SPACE || pens[x + 1].on_blank() != pens[x])))
         };
         if !fits(i) {
             return None;
         }
         let mut n = 1;
-        let end = end.min(i + MAX_STRETCH);
-        while i + n < end && fits(i + n) && pens[i + n] != pens[i + n - 1] {
+        let stop = end.min(i + MAX_STRETCH);
+        while i + n < stop && fits(i + n) && pens[i + n] != pens[i + n - 1] {
             n += 1;
         }
         (n >= 2).then_some(n)
