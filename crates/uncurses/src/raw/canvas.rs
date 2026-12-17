@@ -143,6 +143,10 @@ pub struct Canvas {
     pub(crate) erase: bool,
     /// Some row was painted since the last render.
     pub(crate) painted: bool,
+    /// The terminal's pen carries over from one render to the next.
+    pub(crate) keep_pen: bool,
+    /// Inline pens as the color profile reduces them, by hash.
+    pub(crate) reduced: Vec<(Pen, Pen)>,
     pub(crate) scratch: Scratch,
 }
 
@@ -169,6 +173,8 @@ impl Canvas {
             wire: Pen::DEFAULT,
             erase: true,
             painted: false,
+            keep_pen: false,
+            reduced: Vec::new(),
             scratch: Scratch::default(),
         }
     }
@@ -191,6 +197,18 @@ impl Canvas {
     /// Set the color profile colors are reduced to on output.
     pub fn set_color_profile(&mut self, profile: Profile) {
         self.profile = profile;
+        self.reduced.clear();
+    }
+
+    /// Set whether the terminal's pen carries over from one render to the
+    /// next. Off by default: a render ends by resetting the pen, so output
+    /// written afterward is unstyled.
+    ///
+    /// Turn it on when only the canvas writes to the terminal: the pen of
+    /// the last cell drawn carries over, which saves the reset and the pen
+    /// change after it on every frame.
+    pub fn set_keep_pen(&mut self, keep: bool) {
+        self.keep_pen = keep;
     }
 
     /// Set the sequences the terminal supports beyond cursor addressing.
@@ -220,6 +238,7 @@ impl Canvas {
         resized.profile = self.profile;
         resized.optimizations = self.optimizations;
         resized.autowrap = self.autowrap;
+        resized.keep_pen = self.keep_pen;
         // The tables keep their entries so pens stay valid.
         resized.pens = std::mem::take(&mut self.pens);
         resized.clusters = std::mem::take(&mut self.clusters);
@@ -359,7 +378,7 @@ impl Canvas {
     /// Paint columns `x..x + len` of row `y` with `glyph` and `pen`,
     /// clipped to the row. A wide glyph repeats as long as it fits whole.
     pub fn fill(&mut self, x: u16, y: u16, len: u16, glyph: Glyph, pen: Pen) {
-        if y >= self.height || x >= self.width || glyph.is_continuation() {
+        if y >= self.height || x >= self.width || len == 0 || glyph.is_continuation() {
             return;
         }
         let row = usize::from(y) * usize::from(self.width);
@@ -423,7 +442,9 @@ impl Canvas {
         let row = usize::from(y) * usize::from(self.width);
         let end = row + usize::from(self.width);
         let start = row + usize::from(x);
-        self.unhook_left(row, start);
+        // Painting over the tail of a wide glyph blanks its head, but only
+        // once something is painted.
+        let owner = self.next.glyphs[start].is_continuation();
 
         let bytes = text.as_bytes();
         let (mut i, mut col) = (0, start);
@@ -443,7 +464,10 @@ impl Canvas {
                 continue;
             }
             let rest = &text[i..];
-            let cluster = crate::unicode::graphemes(rest).next().unwrap_or(rest);
+            let cluster = match single_scalar(rest) {
+                Some(len) => &rest[..len],
+                None => crate::unicode::graphemes(rest).next().unwrap_or(rest),
+            };
             i += cluster.len();
             let width = self
                 .policy
@@ -464,8 +488,13 @@ impl Canvas {
             self.next.pens[col..col + w].fill(pen);
             col += w;
         }
-        self.unhook_right(row, col);
-        self.touch(y, start - row, col - row);
+        if col > start {
+            if owner {
+                self.blank_owner(row, start);
+            }
+            self.unhook_right(row, col);
+            self.touch(y, start - row, col - row);
+        }
         (col - row) as u16
     }
 
@@ -500,13 +529,18 @@ impl Canvas {
     /// Before painting from cell `at`, blank a wide glyph left of it whose
     /// continuation `at` is.
     fn unhook_left(&mut self, row: usize, at: usize) {
-        if at >= self.next.glyphs.len() || !self.next.glyphs[at].is_continuation() {
-            return;
+        if at < self.next.glyphs.len() && self.next.glyphs[at].is_continuation() {
+            self.blank_owner(row, at);
         }
+    }
+
+    /// Blank the wide glyph whose continuation cell `at` held, up to `at`.
+    fn blank_owner(&mut self, row: usize, at: usize) {
         let mut owner = at;
-        while owner > row && self.next.glyphs[owner].is_continuation() {
+        while owner > row && self.next.glyphs[owner - 1].is_continuation() {
             owner -= 1;
         }
+        let owner = owner.saturating_sub(1).max(row);
         self.next.glyphs[owner..at].fill(Glyph::SPACE);
         self.touch_cells(row, owner, at);
     }
@@ -551,6 +585,42 @@ fn printable_ascii_prefix(bytes: &[u8]) -> usize {
         .iter()
         .take_while(|&&b| b.wrapping_sub(0x20) < 0x5F)
         .count()
+}
+
+/// The length of the first scalar of `text` when it is a cluster on its
+/// own, which skips grapheme segmentation for most text.
+///
+/// A scalar stands alone when neither it nor the next one can join a
+/// cluster: both lie in blocks whose every character breaks clusters on
+/// both sides (Latin, Greek, Cyrillic, punctuation, symbols, box drawing,
+/// braille, kana, CJK, and Hangul syllables), or the next one is ASCII,
+/// which never extends what precedes it. Anything else is segmented.
+#[inline]
+fn single_scalar(text: &str) -> Option<usize> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let alone = breaks_both_sides(first)
+        && chars
+            .next()
+            .is_none_or(|c| c.is_ascii() || breaks_both_sides(c));
+    alone.then(|| first.len_utf8())
+}
+
+/// Whether `c` is in a block where every character has the grapheme
+/// cluster break property Other, so no rule joins it to a neighbor except
+/// through a following extender, joiner, or selector.
+#[inline]
+fn breaks_both_sides(c: char) -> bool {
+    matches!(c as u32,
+        0x00A0..=0x00AC | 0x00AE..=0x02FF // Latin-1 (less the soft hyphen) to spacing modifiers
+        | 0x0370..=0x0482 | 0x048A..=0x052F // Greek and Cyrillic, less combining marks
+        | 0x2010..=0x2027 | 0x2030..=0x205E | 0x2070..=0x20CF // punctuation, super- and subscripts, currency
+        | 0x2100..=0x2BFF // letterlike to miscellaneous symbols, with box drawing and braille
+        | 0x3000..=0x3029 | 0x3030..=0x3098 | 0x309B..=0x31FF // CJK punctuation, kana, bopomofo
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF // CJK ideographs
+        | 0xAC00..=0xD7A3 // Hangul syllables
+        | 0xFF01..=0xFF9D // fullwidth and halfwidth forms, less the sound marks
+    )
 }
 
 /// Store printable ASCII bytes as glyphs, one zero-extended byte each.

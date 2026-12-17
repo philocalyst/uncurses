@@ -51,7 +51,7 @@ impl Canvas {
                 self.render_row(out, y, span);
             }
         }
-        if self.wire != Pen::DEFAULT {
+        if !self.keep_pen && self.wire != Pen::DEFAULT {
             self.set_pen(out, Pen::DEFAULT);
         }
         self.collect_garbage();
@@ -408,6 +408,9 @@ impl Canvas {
             Cursor::Unknown => None,
         };
         let cha = self.optimizations.contains(Optimizations::CHA);
+        let bs = self.optimizations.contains(Optimizations::BS);
+        // Without ONLCR, a line feed moves down and keeps the column.
+        let lf = !self.optimizations.contains(Optimizations::ONLCR);
         let relative = from.map(|(cr, cx, cy)| {
             if x == 0 && y > cy && y - cy <= 4 {
                 // Carriage return and line feeds: one byte a row. A line
@@ -416,8 +419,8 @@ impl Canvas {
                 let feeds = usize::from(y - cy);
                 return (1 + feeds, Move::Lines(y - cy));
             }
-            let (v_len, v) = vertical(cy, y);
-            let (h_len, h) = horizontal(cx, x, cha);
+            let (v_len, v) = vertical(cy, y, lf);
+            let (h_len, h) = horizontal(cx, x, cha, bs);
             (usize::from(cr) + v_len + h_len, Move::Relative(cr, v, h))
         });
         match relative {
@@ -429,9 +432,13 @@ impl Canvas {
 
     /// Change the terminal's pen.
     pub(super) fn set_pen(&mut self, out: &mut Vec<u8>, pen: Pen) {
-        if self.profile == Profile::TrueColor
-            && let Some(change) = ColorChange::new(self.wire, pen)
-        {
+        let (from, to) = (self.reduce(self.wire), self.reduce(pen));
+        if from == to && from.table_index().is_none() {
+            // The profile draws both the same way.
+            self.wire = pen;
+            return;
+        }
+        if let Some(change) = ColorChange::new(from, to) {
             out.emit(change);
             self.wire = pen;
             return;
@@ -446,6 +453,31 @@ impl Canvas {
             out.emit(LinkChange(to_link));
         }
         self.wire = pen;
+    }
+
+    /// An inline pen as the color profile draws it; a pen kept in the table
+    /// is returned as is. Reductions are remembered in a small cache, so a
+    /// frame of few pens reduces each once.
+    #[inline]
+    fn reduce(&mut self, pen: Pen) -> Pen {
+        if self.profile == Profile::TrueColor || pen.table_index().is_some() {
+            return pen;
+        }
+        const SLOTS: usize = 256;
+        if self.reduced.is_empty() {
+            // A table pen never is a key, so it marks an empty slot.
+            self.reduced
+                .resize(SLOTS, (Pen::from_table_index(0), Pen::DEFAULT));
+        }
+        let slot = (pen.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        let (key, reduced) = self.reduced[slot];
+        if key == pen {
+            return reduced;
+        }
+        let style = pen.style().unwrap_or_default();
+        let reduced = Pen::inline(&convert_style(style, self.profile)).unwrap_or(Pen::DEFAULT);
+        self.reduced[slot] = (pen, reduced);
+        reduced
     }
 
     /// Drop pen-table entries and clusters no frame refers to, once the
@@ -602,7 +634,7 @@ fn cup_len(x: u16, y: u16) -> usize {
 
 /// The cheapest move within a row, from column `from` to column `to`.
 #[inline]
-fn horizontal(from: u16, to: u16, cha: bool) -> (usize, Option<Horizontal>) {
+fn horizontal(from: u16, to: u16, cha: bool, bs: bool) -> (usize, Option<Horizontal>) {
     use Horizontal::*;
     if from == to {
         return (0, None);
@@ -611,6 +643,8 @@ fn horizontal(from: u16, to: u16, cha: bool) -> (usize, Option<Horizontal>) {
         (csi_len(u32::from(to - from)), Forward(to - from))
     } else if to == 0 {
         (1, Return)
+    } else if bs && from - to <= 2 {
+        (usize::from(from - to), Backspace(from - to))
     } else {
         (csi_len(u32::from(from - to)), Back(from - to))
     };
@@ -621,6 +655,24 @@ fn horizontal(from: u16, to: u16, cha: bool) -> (usize, Option<Horizontal>) {
         absolute
     };
     (len, Some(h))
+}
+
+/// The cheapest move between rows, keeping the column. Line feeds keep it
+/// only when `lf` says so.
+#[inline]
+fn vertical(from: u16, to: u16, lf: bool) -> (usize, Option<Vertical>) {
+    if from == to {
+        (0, None)
+    } else if to > from && lf && to - from <= 2 {
+        (usize::from(to - from), Some(Vertical::LineFeed(to - from)))
+    } else if to > from {
+        (
+            csi_len(u32::from(to - from)),
+            Some(Vertical::Down(to - from)),
+        )
+    } else {
+        (csi_len(u32::from(from - to)), Some(Vertical::Up(from - to)))
+    }
 }
 
 /// A relative cursor move.
@@ -657,25 +709,12 @@ unsafe impl Emit for Move {
     }
 }
 
-/// The cheapest move between rows, keeping the column.
-#[inline]
-fn vertical(from: u16, to: u16) -> (usize, Option<Vertical>) {
-    if from == to {
-        (0, None)
-    } else if to > from {
-        (
-            csi_len(u32::from(to - from)),
-            Some(Vertical::Down(to - from)),
-        )
-    } else {
-        (csi_len(u32::from(from - to)), Some(Vertical::Up(from - to)))
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Horizontal {
     Forward(u16),
     Back(u16),
+    /// At most two backspaces.
+    Backspace(u16),
     Column(u16),
     Return,
 }
@@ -684,6 +723,8 @@ enum Horizontal {
 enum Vertical {
     Down(u16),
     Up(u16),
+    /// At most two line feeds.
+    LineFeed(u16),
 }
 
 // SAFETY: each arm writes one sequence within `CSI_LEN`.
@@ -699,6 +740,7 @@ unsafe impl Emit for Horizontal {
             Self::Back(n) => Cub::new(n).emit(w),
             Self::Column(x) => Cha(x).emit(w),
             Self::Return => w.byte(b'\r'),
+            Self::Backspace(n) => w.word(0x0808, usize::from(n)),
         }
     }
 }
@@ -714,6 +756,7 @@ unsafe impl Emit for Vertical {
         match *self {
             Self::Down(n) => Cud::new(n).emit(w),
             Self::Up(n) => Cuu::new(n).emit(w),
+            Self::LineFeed(n) => w.word(0x0A0A, usize::from(n)),
         }
     }
 }

@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use super::{Canvas, Glyph, Pen};
-use crate::color::Color;
+use crate::color::{Color, Profile};
+use crate::renderer::Optimizations;
 use crate::style::{Link, Style, UnderlineStyle};
 
 /// A canvas and the emulator its output feeds.
@@ -16,6 +17,8 @@ struct Harness {
     canvas: Canvas,
     vt: vt100::Parser,
     out: Vec<u8>,
+    profile: Profile,
+    onlcr: bool,
 }
 
 impl Harness {
@@ -24,6 +27,8 @@ impl Harness {
             canvas: Canvas::new(width, height),
             vt: vt100::Parser::new(height, width, 0),
             out: Vec::new(),
+            profile: Profile::TrueColor,
+            onlcr: false,
         }
     }
 
@@ -31,7 +36,19 @@ impl Harness {
     fn render(&mut self) -> &[u8] {
         self.out.clear();
         self.canvas.render(&mut self.out);
-        self.vt.process(&self.out);
+        if self.onlcr {
+            // The terminal driver turns each line feed into CR LF.
+            let mut cooked = Vec::with_capacity(self.out.len());
+            for &b in &self.out {
+                if b == b'\n' {
+                    cooked.push(b'\r');
+                }
+                cooked.push(b);
+            }
+            self.vt.process(&cooked);
+        } else {
+            self.vt.process(&self.out);
+        }
         &self.out
     }
 
@@ -58,6 +75,7 @@ impl Harness {
                     text => text,
                 };
                 let (style, _) = self.canvas.pen_style(pen);
+                let style = crate::style::diff::convert_style(style, self.profile);
                 let has = |flag| style.attrs.contains(flag);
                 use crate::style::AttrFlags as A;
                 let checks = [
@@ -278,6 +296,100 @@ fn repeated_rows_still_find_their_distance() {
 }
 
 #[test]
+fn repeating_rows_scroll_by_the_shortest_distance() {
+    // Rows that repeat every three match at distances 1, 4, -2, and more;
+    // the block that moved by one is the longest, and it wins.
+    let mut h = Harness::new(30, 15);
+    let rows = ["aaaa aaaa", "bbbb bbbb", "cccc cccc"];
+    for y in 0..15 {
+        h.canvas
+            .put_str(0, y, rows[usize::from(y) % 3], Pen::DEFAULT);
+    }
+    h.render();
+    for y in 0..15 {
+        h.canvas.fill(0, y, 30, Glyph::SPACE, Pen::DEFAULT);
+        h.canvas
+            .put_str(0, y, rows[(usize::from(y) + 1) % 3], Pen::DEFAULT);
+    }
+    let bytes = h.render().to_vec();
+    h.assert_shown("repeating rows");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.starts_with("\x1b[1;15r\x1b[S\x1b[r"), "{text:?}");
+}
+
+#[test]
+fn short_moves_use_backspace_and_line_feed_where_they_keep_their_meaning() {
+    let mut h = Harness::new(20, 4);
+    h.canvas
+        .set_optimizations(Optimizations::xterm() | Optimizations::BS);
+    h.canvas.put_str(0, 0, "abcdef", Pen::DEFAULT);
+    h.render();
+    let mut caret = Vec::new();
+    h.canvas.place_cursor(&mut caret, 4, 0);
+    h.vt.process(&caret);
+    h.canvas.put_str(2, 0, "X", Pen::DEFAULT);
+    // Two backspaces, not `CSI 2 D`.
+    assert_eq!(h.render(), b"\x08\x08X");
+    h.canvas.put_str(3, 1, "Y", Pen::DEFAULT);
+    // Without ONLCR a line feed keeps the column.
+    assert_eq!(h.render(), b"\nY");
+    h.assert_shown("short moves");
+}
+
+#[test]
+fn the_pen_can_carry_over_between_renders() {
+    let mut h = Harness::new(20, 2);
+    h.canvas.set_keep_pen(true);
+    let red = h.canvas.pen(&Style::new().fg(Color::Red));
+    h.canvas.put_str(0, 0, "a", red);
+    assert_eq!(h.render(), b"\x1b[m\x1b[H\x1b[2J\x1b[31ma");
+    h.canvas.put_str(1, 0, "b", red);
+    assert_eq!(h.render(), b"b");
+    h.assert_shown("carried pen");
+}
+
+#[test]
+fn pens_a_profile_draws_alike_need_no_change() {
+    let mut h = Harness::new(20, 2);
+    h.profile = Profile::Ansi256;
+    h.canvas.set_color_profile(h.profile);
+    // Both reduce to the same palette entry.
+    let a = h.canvas.pen(&Style::new().fg(Color::Rgb(255, 0, 0)));
+    let b = h.canvas.pen(&Style::new().fg(Color::Rgb(254, 1, 1)));
+    h.canvas.put_str(0, 0, "a", a);
+    h.canvas.put_str(1, 0, "b", b);
+    assert_eq!(h.render(), b"\x1b[m\x1b[H\x1b[2J\x1b[38;5;196mab\x1b[m");
+    h.assert_shown("reduced pens");
+}
+
+#[test]
+fn clusters_are_kept_whole_around_the_single_scalar_path() {
+    let mut canvas = Canvas::new(20, 1);
+    let end = canvas.put_str(
+        0,
+        0,
+        "e\u{301}\u{e9}\u{301}\u{65e5}\u{672c}\u{1f1fa}\u{1f1f8}x",
+        Pen::DEFAULT,
+    );
+    let texts: Vec<String> = (0..end)
+        .filter_map(|x| canvas.get(x, 0))
+        .filter(|(g, _)| !g.is_continuation())
+        .map(|(g, _)| canvas.text(g).to_string())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "e\u{301}",
+            "\u{e9}\u{301}",
+            "\u{65e5}",
+            "\u{672c}",
+            "\u{1f1fa}\u{1f1f8}",
+            "x"
+        ]
+    );
+}
+
+#[test]
 fn random_frames_render_to_what_is_painted() {
     for (width, height) in [(1, 1), (2, 3), (13, 5), (40, 12), (80, 3)] {
         let mut state = 0x2545_f491_4f6c_dd1d ^ u64::from(width) << 32 ^ u64::from(height);
@@ -431,6 +543,18 @@ fn an_assumed_blank_screen_redraws_only_what_is_not_blank() {
 }
 
 #[test]
+fn painting_nothing_leaves_a_wide_glyph_whole() {
+    let mut canvas = Canvas::new(6, 1);
+    canvas.put_str(0, 0, "\u{4e2d}", Pen::DEFAULT);
+    let wide = canvas.get(0, 0).unwrap().0;
+    canvas.put_str(1, 0, "", Pen::DEFAULT);
+    canvas.put_str(1, 0, "\n\t", Pen::DEFAULT);
+    canvas.fill(1, 0, 0, Glyph::SPACE, Pen::DEFAULT);
+    assert_eq!(canvas.get(0, 0).unwrap().0, wide);
+    assert!(canvas.get(1, 0).unwrap().0.is_continuation());
+}
+
+#[test]
 fn a_cluster_that_does_not_fit_leaves_blanks() {
     let mut canvas = Canvas::new(3, 1);
     assert_eq!(canvas.put_str(0, 0, "ab\u{4e2d}", Pen::DEFAULT), 3);
@@ -466,6 +590,24 @@ fn fuzz_random_frames_with_resizes() {
             1 + (next(&mut state) % 30) as u16,
         );
         let mut h = Harness::new(width, height);
+        // Each round draws on a different terminal.
+        let mut optimizations = Optimizations::xterm();
+        for flag in [
+            Optimizations::BS,
+            Optimizations::ONLCR,
+            Optimizations::ECH,
+            Optimizations::BCE,
+            Optimizations::CHA,
+            Optimizations::CSR,
+        ] {
+            optimizations.set(flag, next(&mut state).is_multiple_of(2));
+        }
+        h.onlcr = optimizations.contains(Optimizations::ONLCR);
+        h.profile =
+            [Profile::TrueColor, Profile::Ansi256, Profile::Ansi][(next(&mut state) % 3) as usize];
+        h.canvas.set_optimizations(optimizations);
+        h.canvas.set_color_profile(h.profile);
+        h.canvas.set_keep_pen(next(&mut state).is_multiple_of(2));
         let pens = pens(&mut h.canvas);
         for frame in 0..200 {
             if next(&mut state).is_multiple_of(50) {
@@ -479,7 +621,10 @@ fn fuzz_random_frames_with_resizes() {
             }
             paint_randomly(&mut h.canvas, &pens, &mut state);
             h.render();
-            h.assert_shown(&format!("round {round} {width}x{height} frame {frame}"));
+            h.assert_shown(&format!(
+                "round {round} {width}x{height} frame {frame} {optimizations:?} {:?}",
+                h.profile
+            ));
         }
     }
 }
