@@ -258,6 +258,21 @@ impl Canvas {
         self.painted = true;
     }
 
+    /// Note that the terminal's screen was erased with the default pen, as
+    /// by `CSI 2 J`, so everything shown is blank. Painted columns that are
+    /// not blank are drawn again by the next render.
+    pub fn assume_blank(&mut self) {
+        self.erase = false;
+        self.cursor = Cursor::Unknown;
+        self.shown.glyphs.fill(Glyph::SPACE);
+        self.shown.pens.fill(Pen::DEFAULT);
+        self.damage.fill(Span {
+            lo: 0,
+            hi: self.width,
+        });
+        self.painted = true;
+    }
+
     /// The pen that draws `style`.
     ///
     /// Styles with an underline color are kept in the canvas's pen table;
@@ -288,7 +303,11 @@ impl Canvas {
         self.glyph_of_width(cluster, width)
     }
 
-    fn glyph_of_width(&mut self, cluster: &str, width: u8) -> Option<Glyph> {
+    /// The glyph for one grapheme cluster that takes `width` columns, as
+    /// measured elsewhere, such as by a layout engine that placed it.
+    ///
+    /// Returns `None` for a width of zero or an empty cluster.
+    pub fn glyph_of_width(&mut self, cluster: &str, width: u8) -> Option<Glyph> {
         if width == 0 {
             return None;
         }
