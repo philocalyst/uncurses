@@ -43,41 +43,6 @@ pub(crate) mod term;
 #[cfg(test)]
 mod tests;
 
-// The cell encoder behind `Screen`.
-pub(crate) mod buffer;
-pub(crate) mod color_cache;
-mod commit;
-pub mod cost;
-pub(crate) mod cursor;
-#[cfg(test)]
-mod cursor_planner_tests;
-pub(crate) mod frame;
-pub(crate) mod hash;
-pub(crate) mod scroll;
-pub(crate) mod sgr;
-pub(crate) mod state;
-pub(crate) mod sync;
-pub(crate) mod tabstops;
-pub(crate) mod transform;
-
-#[cfg(test)]
-mod transform_branch_tests;
-
-#[cfg(test)]
-#[path = "tests/golden.rs"]
-mod golden;
-
-#[cfg(test)]
-#[path = "tests/render.rs"]
-mod render_tests;
-
-#[cfg(test)]
-#[path = "tests/optimizations_golden.rs"]
-mod optimizations_golden;
-
-pub(crate) use buffer::RenderBuffer;
-pub(crate) use state::CellEncoder;
-
 pub use canvas::{Canvas, Plane, RowDamage, RowsMut};
 pub use caps::Optimizations;
 pub use glyph::{Glyph, GlyphText};
