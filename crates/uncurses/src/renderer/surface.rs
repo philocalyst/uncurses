@@ -116,18 +116,50 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> SurfaceMut for Canvas<
     }
     #[inline]
     fn set_cell(&mut self, pos: Position, cell: &Cell) {
-        if cell.is_continuation() || !self.contains(pos) {
-            return;
-        }
-        // A cell with no text still claims its columns.
-        let Some(glyph) = (match cell.content() {
-            "" => self.atlas.blank_of_width(cell.width()),
-            text => self.atlas.glyph_of_width(text, cell.width()),
-        }) else {
+        let width = cell.width();
+        let Some(i) = self.index(pos.x, pos.y).filter(|_| width > 0) else {
             return;
         };
+        let text = cell.content();
+        let glyph = match Glyph::encoding(text, width) {
+            Some(Some(glyph)) => glyph,
+            Some(None) => return,
+            None => {
+                let held = self.planes.glyphs[i];
+                // A cell takes the cluster it holds when a frame is drawn
+                // again: comparing the text finds it without a lookup.
+                match held.cluster_index() {
+                    Some(index)
+                        if held != Glyph::UNKNOWN
+                            && held.width() == width
+                            && !text.is_empty()
+                            && self.atlas.clusters.holds(index, text) =>
+                    {
+                        held
+                    }
+                    // A cell with no text still claims its columns.
+                    _ => match match text {
+                        "" => self.atlas.blank_of_width(width),
+                        text => self.atlas.glyph_of_width(text, width),
+                    } {
+                        Some(glyph) => glyph,
+                        None => return,
+                    },
+                }
+            }
+        };
         let pen = self.cell_pen(cell);
-        self.put(pos.x, pos.y, glyph, pen);
+        // Most cells of a frame drawn again are what they were.
+        let pens = &self.planes.pens;
+        if self.planes.glyphs[i] == glyph
+            && glyph != Glyph::SPACE
+            && usize::from(pos.x) + usize::from(width) <= usize::from(self.width)
+            && pens[i] == pen
+            && (width == 1 || pens.get(i + 1) == Some(&pen))
+        {
+            return;
+        }
+        self.put_at(i, pos.x, pos.y, glyph, pen);
     }
 }
 
@@ -146,6 +178,16 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> TextSurface for Canvas
     ) -> Position {
         let pos = pos.into();
         let pen = pen.into();
+        if self.contains(pos)
+            && !s.is_empty()
+            && super::lanes::printable_ascii_prefix(s.as_bytes()) == s.len()
+        {
+            let token = match &pen.link {
+                Some(link) => self.atlas.linked_pen(&pen.style, link),
+                None => self.atlas.pen(&pen.style),
+            };
+            return Position::new(self.put_ascii(pos.x, pos.y, s.as_bytes(), token), pos.y);
+        }
         let mode = self.width_policy();
         let clip = self.bounds();
         crate::text::paint_literal(

@@ -259,11 +259,20 @@ impl<'a> Cells<'a> {
     #[inline(always)]
     fn changed_and_wide(self, other: Self) -> (u64, u64) {
         let n = self.len().min(other.len()).min(64);
+        let (g, p) = (&self.glyphs[..n], &self.pens[..n]);
+        let (sg, sp) = (&other.glyphs[..n], &other.pens[..n]);
+        let ((gc, gr), (pc, pr)) = (g.as_chunks::<8>(), p.as_chunks::<8>());
+        let ((sgc, sgr), (spc, spr)) = (sg.as_chunks::<8>(), sp.as_chunks::<8>());
         let (mut changed, mut wide) = (0, 0);
-        for j in 0..n {
-            let g = self.glyphs[j];
-            changed |= u64::from((g != other.glyphs[j]) | (self.pens[j] != other.pens[j])) << j;
-            wide |= u64::from(g.wrapping_sub(1) >= 0x7F) << j;
+        for (k, (((g, p), sg), sp)) in gc.iter().zip(pc).zip(sgc).zip(spc).enumerate() {
+            let (c, v) = crate::renderer::lanes::classify(g, p, sg, sp);
+            changed |= c << (8 * k);
+            wide |= v << (8 * k);
+        }
+        let base = 8 * gc.len();
+        for (j, (((g, p), sg), sp)) in gr.iter().zip(pr).zip(sgr).zip(spr).enumerate() {
+            changed |= u64::from((g != sg) | (p != sp)) << (base + j);
+            wide |= u64::from(g.wrapping_sub(1) >= 0x7F) << (base + j);
         }
         (changed, wide)
     }
@@ -357,23 +366,26 @@ pub(super) fn first_difference(next: &View<'_>, shown: &Planes, from: usize, to:
     i
 }
 
-/// The first cell in `from..to` where the frames agree, or `to`.
+/// The first cell in `from..to` where the frames agree and the painted one
+/// starts a glyph, or `to`: where a changed stretch ends, with the
+/// continuations of its glyphs taken in, which agree in both frames
+/// whenever a wide glyph replaces another.
 #[inline]
-pub(super) fn first_unchanged(next: &View<'_>, shown: &Planes, from: usize, to: usize) -> usize {
+pub(super) fn first_settled(next: &View<'_>, shown: &Planes, from: usize, to: usize) -> usize {
+    const CONTINUATION: u32 = super::Glyph::CONTINUATION.0;
     let (next, shown) = (Cells::of(next, from..to), Cells::of(shown, from..to));
-    // Most changed runs are short: look at the first few cells one at a
-    // time before reading whole words.
     let probe = next.len().min(PROBE);
-    if let Some(x) = (0..probe).find(|&x| next.same_at(shown, x)) {
+    if let Some(x) = (0..probe).find(|&x| next.same_at(shown, x) && next.glyph(x) != CONTINUATION) {
         return from + x;
     }
     let mut at = probe;
     while at < next.len() {
         let len = (next.len() - at).min(64);
-        let same = !next.get(at..at + len).changed(shown.get(at..at + len));
-        let x = same.trailing_zeros() as usize;
-        if x < len {
-            return from + at + x;
+        let cells = next.get(at..at + len);
+        let settled =
+            !cells.changed(shown.get(at..at + len)) & !cells.glyph_mask(CONTINUATION) & below(len);
+        if settled != 0 {
+            return from + at + settled.trailing_zeros() as usize;
         }
         at += len;
     }
@@ -590,11 +602,18 @@ mod tests {
         };
         for _ in 0..2000 {
             let n = (random() % 200) as usize;
-            let shown = Planes::filled(n, Glyph::SPACE, Pen::DEFAULT);
+            let mut shown = Planes::filled(n, Glyph::SPACE, Pen::DEFAULT);
             let mut next = shown.clone();
             // Changes in clumps, so gaps of every length occur.
             let density = random() % 8;
             for x in 0..n {
+                // A wide glyph that replaced another leaves continuations
+                // that agree in both frames.
+                if random() % 13 == 0 {
+                    next.glyphs[x] = Glyph::CONTINUATION;
+                    shown.glyphs[x] = Glyph::CONTINUATION;
+                    continue;
+                }
                 if random() % 8 < density {
                     if random() % 7 == 0 {
                         next.glyphs[x] = Glyph::scalar('é', 1).unwrap();
@@ -643,8 +662,10 @@ mod tests {
                     let differs = |i: usize| {
                         next.glyphs[i] != shown.glyphs[i] || next.pens[i] != shown.pens[i]
                     };
-                    let first = (from..to).find(|&i| !differs(i)).unwrap_or(to);
-                    assert_eq!(first_unchanged(&next.view(), &shown, from, to), first);
+                    let first = (from..to)
+                        .find(|&i| !differs(i) && !next.glyphs[i].is_continuation())
+                        .unwrap_or(to);
+                    assert_eq!(first_settled(&next.view(), &shown, from, to), first);
                     let last = (from..to)
                         .rev()
                         .find(|&i| differs(i))

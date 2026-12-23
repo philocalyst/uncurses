@@ -5,6 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use super::atlas::Atlas;
+use super::lanes::{printable_ascii_prefix, spaces};
 use super::{Glyph, GlyphText, Pen};
 use crate::layout::Size;
 use crate::style::{Link, Style};
@@ -331,9 +332,12 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> Canvas<G, P, D> {
         self.damage.fill(RowDamage::whole(self.width));
     }
 
-    /// Whether any cell was painted since the last render.
+    /// Whether any cell was painted since the last render, read without a
+    /// branch per row, which vectorizes: an idle frame reads every row.
     pub(crate) fn damaged(&self) -> bool {
-        self.damage.iter().any(|row| row.changed())
+        self.damage
+            .iter()
+            .fold(false, |any, row| any | row.changed())
     }
 
     /// The width in columns.
@@ -534,25 +538,47 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> Canvas<G, P, D> {
     /// use that count without rescanning the old row.
     #[inline]
     pub fn put(&mut self, x: u16, y: u16, glyph: Glyph, pen: Pen) -> u16 {
+        match self.index(x, y) {
+            Some(i) => self.put_at(i, x, y, glyph, pen),
+            None => self.put_outside(x, y, glyph, pen),
+        }
+    }
+
+    /// [`put`](Self::put) at cell `i`, which is column `x` of row `y`.
+    #[inline]
+    pub(crate) fn put_at(&mut self, i: usize, x: u16, y: u16, glyph: Glyph, pen: Pen) -> u16 {
         if glyph.is_continuation() {
             return 0;
         }
-        // One column over one column: nothing wide to unhook.
-        if let Some(i) = self.index(x, y)
-            && glyph.width() == 1
-            && self.planes.glyphs[i].width() == 1
+        // A glyph over one as wide that starts in the same column: nothing
+        // to unhook, and its continuations are in place.
+        let w = usize::from(glyph.width());
+        let held = self.planes.glyphs[i];
+        if held != Glyph::UNKNOWN
+            && usize::from(held.width()) == w
+            && usize::from(x) + w <= usize::from(self.width)
         {
             let pen = if glyph == Glyph::SPACE {
                 pen.on_blank()
             } else {
                 pen
             };
-            if self.planes.glyphs[i] == glyph && self.planes.pens[i] == pen {
+            let pens = &mut self.planes.pens[i..i + w];
+            if held == glyph && pens.iter().all(|&p| p == pen) {
                 return 0;
             }
             self.planes.glyphs[i] = glyph;
-            self.planes.pens[i] = pen;
-            self.touch(y, usize::from(x), usize::from(x) + 1);
+            pens.fill(pen);
+            self.touch(y, usize::from(x), usize::from(x) + w);
+            return 0;
+        }
+        self.put_outside(x, y, glyph, pen)
+    }
+
+    /// [`put`](Self::put) where the fast path does not apply.
+    #[inline(never)]
+    fn put_outside(&mut self, x: u16, y: u16, glyph: Glyph, pen: Pen) -> u16 {
+        if glyph.is_continuation() {
             return 0;
         }
         let w = glyph.width();
@@ -578,11 +604,94 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> Canvas<G, P, D> {
         if y >= self.height || x >= self.width {
             return x;
         }
-        self.put_clusters(x, y, text, pen)
+        // A style boundary often leaves a run of one cell. Route a
+        // single scalar through the glyph painter, including its clipping
+        // and overwrite rules, without setting up either text scan.
+        let bytes = text.as_bytes();
+        if bytes.len() <= 4
+            && let Some(c) = text.chars().next()
+            && c.len_utf8() == bytes.len()
+        {
+            let glyph = if c.is_ascii() {
+                Glyph::ascii(c as u8)
+            } else {
+                self.atlas.scalar(c)
+            };
+            let Some(glyph) = glyph else {
+                return x;
+            };
+            self.put(x, y, glyph, pen);
+            return x.saturating_add(u16::from(glyph.width())).min(self.width);
+        }
+        if printable_ascii_prefix(bytes) < bytes.len() {
+            return self.put_clusters(x, y, text, pen);
+        }
+        self.put_ascii(x, y, bytes, pen)
     }
 
-    /// [`put_str`](Self::put_str) a cluster at a time, and printable ASCII a
-    /// run at a time, at a column inside the canvas.
+    /// The caller has already validated printable ASCII and the origin.
+    #[inline]
+    pub(super) fn put_ascii(&mut self, x: u16, y: u16, bytes: &[u8], pen: Pen) -> u16 {
+        if bytes.is_empty() {
+            return x;
+        }
+        // Printable ASCII to the end: a byte per column, nothing to measure.
+        let row = usize::from(y) * usize::from(self.width);
+        let start = row + usize::from(x);
+        let n = bytes.len().min(usize::from(self.width - x));
+        let blank = pen.on_blank();
+        // The last chance to see which cells keep their value is before the
+        // store, and a renderer keeping no image of its own has no other.
+        // Never narrow damage left by earlier writes.
+        let touched = self.damage[usize::from(y)];
+        let covered = touched.lo <= x && usize::from(touched.hi) >= usize::from(x) + n;
+        let (lo, hi) = if !covered {
+            let same_block = |i: usize| {
+                let range = start + i..start + i + 16;
+                super::lanes::ascii_equal(
+                    &bytes[i..i + 16],
+                    self.planes.glyph_words(range.clone()),
+                    self.planes.pen_words(range),
+                    pen.0,
+                )
+            };
+            let (mut lo, mut hi) = (0, n);
+            if blank == pen {
+                while lo + 16 <= hi && same_block(lo) {
+                    lo += 16;
+                }
+                while lo + 16 <= hi && same_block(hi - 16) {
+                    hi -= 16;
+                }
+            }
+            let differs = |&i: &usize| {
+                let b = bytes[i];
+                self.planes.glyphs[start + i].0 != u32::from(b)
+                    || self.planes.pens[start + i] != if b == b' ' { blank } else { pen }
+            };
+            let Some(first) = (lo..hi).find(differs) else {
+                return x + n as u16;
+            };
+            let last = (first + 1..hi).rfind(differs).unwrap_or(first);
+            (first, last + 1)
+        } else {
+            (0, n)
+        };
+        let owner = self.planes.glyphs[start + lo].is_continuation();
+        paint_ascii(
+            &bytes[lo..hi],
+            &mut self.planes.glyphs[start + lo..start + hi],
+            &mut self.planes.pens[start + lo..start + hi],
+            pen,
+            blank,
+        );
+        self.painted_over(y, owner, start + lo, start + hi);
+        x + n as u16
+    }
+
+    /// [`put_str`](Self::put_str) of text that is not all printable ASCII,
+    /// a cluster at a time, at a column inside the canvas.
+    #[inline(never)]
     fn put_clusters(&mut self, x: u16, y: u16, text: &str, pen: Pen) -> u16 {
         let row = usize::from(y) * usize::from(self.width);
         let end = row + usize::from(self.width);
@@ -613,9 +722,17 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> Canvas<G, P, D> {
                 continue;
             }
             let rest = &text[i..];
-            let cluster = crate::unicode::graphemes(rest).next().unwrap_or(rest);
-            i += cluster.len();
-            let glyph = self.atlas.glyph(cluster);
+            let glyph = match single_scalar(rest) {
+                Some(c) => {
+                    i += c.len_utf8();
+                    self.atlas.scalar(c)
+                }
+                None => {
+                    let cluster = crate::unicode::graphemes(rest).next().unwrap_or(rest);
+                    i += cluster.len();
+                    self.atlas.glyph(cluster)
+                }
+            };
             let Some(glyph) = glyph else {
                 continue;
             };
@@ -753,19 +870,68 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> Canvas<G, P, D> {
     }
 }
 
-/// How many bytes from the start are printable ASCII.
-fn printable_ascii_prefix(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .take_while(|&&b| b.wrapping_sub(0x20) < 0x5F)
-        .count()
+/// The first scalar of `text` when it is a cluster on its
+/// own, which skips grapheme segmentation for most text.
+///
+/// A scalar stands alone when neither it nor the next one can join a
+/// cluster: both lie in blocks whose every character breaks clusters on
+/// both sides (Latin, Greek, Cyrillic, punctuation, symbols, box drawing,
+/// braille, kana, CJK, and Hangul syllables), or the next one is ASCII,
+/// which never extends what precedes it. Anything else is segmented.
+#[inline]
+fn single_scalar(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let alone = breaks_both_sides(first)
+        && chars
+            .next()
+            .is_none_or(|c| c.is_ascii() || breaks_both_sides(c));
+    alone.then_some(first)
+}
+
+/// Whether `c` is in a block where every character has the grapheme
+/// cluster break property Other, so no rule joins it to a neighbor except
+/// through a following extender, joiner, or selector.
+#[inline]
+fn breaks_both_sides(c: char) -> bool {
+    matches!(c as u32,
+        0x00A0..=0x00AC | 0x00AE..=0x02FF // Latin-1 (less the soft hyphen) to spacing modifiers
+        | 0x0370..=0x0482 | 0x048A..=0x052F // Greek and Cyrillic, less combining marks
+        | 0x2010..=0x2027 | 0x2030..=0x205E | 0x2070..=0x20CF // punctuation, super- and subscripts, currency
+        | 0x2100..=0x2BFF // letterlike to miscellaneous symbols, with box drawing and braille
+        | 0x3000..=0x3029 | 0x3030..=0x3098 | 0x309B..=0x31FF // CJK punctuation, kana, bopomofo
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF // CJK ideographs
+        | 0xAC00..=0xD7A3 // Hangul syllables
+        | 0xFF01..=0xFF9D // fullwidth and halfwidth forms, less the sound marks
+    )
 }
 
 /// Store printable ASCII bytes as glyphs, one zero-extended byte each, and
 /// their pens: `blank` for a space and `pen` for the rest.
+///
+/// The glyphs are a widening copy and, when a blank looks like the pen, the
+/// pens a fill, both vector code. Otherwise every 16 bytes are a fill with
+/// the spaces then patched from a mask, as text is mostly not spaces, and
+/// the bytes after the last 16 a select each.
+#[inline]
 fn paint_ascii(bytes: &[u8], glyphs: &mut [Glyph], pens: &mut [Pen], pen: Pen, blank: Pen) {
-    for ((glyph, p), &b) in glyphs.iter_mut().zip(pens.iter_mut()).zip(bytes) {
+    for (glyph, &b) in glyphs.iter_mut().zip(bytes) {
         *glyph = Glyph(u32::from(b));
+    }
+    let pens = &mut pens[..bytes.len()];
+    if blank == pen {
+        pens.fill(pen);
+        return;
+    }
+    let (chunks, rest) = bytes.as_chunks::<16>();
+    let (head, tail) = pens.split_at_mut(16 * chunks.len());
+    for (chunk, pens) in chunks.iter().zip(head.as_chunks_mut::<16>().0) {
+        pens.fill(pen);
+        for i in spaces(chunk) {
+            pens[i] = blank;
+        }
+    }
+    for (p, &b) in tail.iter_mut().zip(rest) {
         *p = if b == b' ' { blank } else { pen };
     }
 }
