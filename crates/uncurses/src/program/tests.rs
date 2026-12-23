@@ -3129,3 +3129,47 @@ fn apple_terminal_truecolor_is_detected_before_capability_probes() {
         assert_eq!(program.screen().color_profile(), expected, "{version}");
     }
 }
+
+#[test]
+fn keyboard_adoption_does_not_wait_or_override_a_choice() {
+    use crate::ansi::kitty::KittyKeyboardFlags as Flags;
+    use crate::event::ModifyOtherKeysMode;
+    let flags = Flags::DISAMBIGUATE_ESCAPE_CODES;
+    for kitty in [false, true] {
+        let out = RefCell::new(Vec::new());
+        let mut app = Program::for_test(&out, (20, 1));
+        let mut caps = Capabilities::default();
+        assert!(!app.adopt_keyboard(&caps, flags).unwrap());
+        assert!(out.borrow().is_empty());
+        caps.record(&Event::ModifyOtherKeys(ModifyOtherKeysMode::Disabled));
+        if kitty {
+            caps.record(&Event::KittyKeyboardEnhancements(Flags::empty()));
+        }
+        assert!(app.adopt_keyboard(&caps, flags).unwrap());
+        let wire = written(&out);
+        assert_eq!(wire.contains("\x1b[=1;1u"), kitty);
+        assert_eq!(wire.contains("\x1b[>4;2m"), !kitty);
+        caps.record(&Event::KittyKeyboardEnhancements(flags));
+        assert!(!app.adopt_keyboard(&caps, flags).unwrap());
+        assert_eq!(written(&out), wire);
+    }
+}
+
+#[test]
+fn late_rgb_cannot_undo_a_forced_profile_or_enable_disabled_color() {
+    let mut caps = Capabilities::default();
+    caps.record(&Event::Termcap {
+        recognized: true,
+        entries: vec![("RGB".into(), None)],
+    });
+    for profile in [Profile::Disabled, Profile::Ascii, Profile::Ansi256] {
+        let buf = RefCell::new(Vec::new());
+        let mut app = Program::for_test(&buf, (10, 1));
+        if profile == Profile::Ansi256 {
+            app.options.color_profile = Some(profile);
+        }
+        app.screen_mut().set_color_profile(profile);
+        app.apply_defaults(&caps).unwrap();
+        assert_eq!(app.screen().color_profile(), profile);
+    }
+}
