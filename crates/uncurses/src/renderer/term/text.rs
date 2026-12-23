@@ -18,7 +18,11 @@ pub(in crate::renderer) struct Stroke {
 pub(in crate::renderer) enum Text {
     Ascii,
     Scalars,
+    /// Glyphs with clusters among them, each of which the terminal draws at
+    /// the width the canvas measured.
+    Glyphs,
     Cluster(u32),
+    Styled,
     /// A glyph cut by the right edge, which shows as blanks.
     Clipped,
 }
@@ -137,6 +141,36 @@ unsafe impl Emit for Scalars<'_> {
     }
 }
 
+/// Glyphs and their continuations, clusters among them, read from `clusters`.
+pub(crate) struct Glyphs<'a> {
+    pub glyphs: &'a [Glyph],
+    pub clusters: &'a Clusters,
+}
+
+// SAFETY: a scalar's four bytes, or what a cluster's text writes.
+unsafe impl Emit for Glyphs<'_> {
+    #[inline]
+    fn max_len(&self) -> usize {
+        let each = |&g: &Glyph| match g.cluster_index() {
+            Some(index) => ClusterText(self.clusters.get(index), g).max_len(),
+            None => 4,
+        };
+        self.glyphs.iter().map(each).sum()
+    }
+    #[inline]
+    fn emit(&self, w: &mut Writer<'_>) {
+        for &glyph in self.glyphs {
+            match glyph.cluster_index() {
+                Some(index) => ClusterText(self.clusters.get(index), glyph).emit(w),
+                None => {
+                    let (word, len) = glyph.utf8();
+                    w.word(u64::from(word), len);
+                }
+            }
+        }
+    }
+}
+
 /// The text of a cluster glyph, or blanks across its columns for one with
 /// no text: a cell that claims columns still has to move the cursor past
 /// them.
@@ -157,6 +191,34 @@ unsafe impl Emit for ClusterText<'_> {
         } else {
             w.bytes(self.0.as_bytes());
         }
+    }
+}
+
+/// Narrow scalar glyphs, each after the change to the pen it needs, from
+/// the terminal's pen in `wire`, which is left holding the last one.
+struct Styled<'a> {
+    glyphs: &'a [Glyph],
+    pens: &'a [Pen],
+    wire: &'a std::cell::Cell<Pen>,
+}
+
+// SAFETY: at most a pen change and a scalar per glyph.
+unsafe impl Emit for Styled<'_> {
+    #[inline(always)]
+    fn max_len(&self) -> usize {
+        self.glyphs.len() * (SGR_LEN + 4)
+    }
+
+    #[inline]
+    fn emit(&self, w: &mut Writer<'_>) {
+        let mut wire = self.wire.get();
+        for (&glyph, &pen) in self.glyphs.iter().zip(self.pens) {
+            let to = wire.for_cell(glyph, pen);
+            PenSgr::between(wire, to).emit(w);
+            wire = to;
+            Scalar(glyph).emit(w);
+        }
+        self.wire.set(wire);
     }
 }
 
@@ -229,6 +291,26 @@ impl Term {
         match text {
             Text::Ascii => write_text(o.bytes, prefix, glyphs, repeatable, Ascii, MIN_REPEAT),
             Text::Scalars => write_text(o.bytes, prefix, glyphs, repeatable, Scalars, 3),
+            // A repeat would copy only a cluster's last code point.
+            Text::Glyphs => o.bytes.emit((
+                prefix,
+                Glyphs {
+                    glyphs,
+                    clusters: o.clusters,
+                },
+            )),
+            Text::Styled => {
+                let wire = std::cell::Cell::new(pen);
+                o.bytes.emit((
+                    prefix,
+                    Styled {
+                        glyphs,
+                        pens,
+                        wire: &wire,
+                    },
+                ));
+                self.pen = Some(wire.get());
+            }
             Text::Clipped => {
                 o.bytes.emit(prefix);
                 o.bytes.extend(std::iter::repeat_n(b' ', glyphs.len()));

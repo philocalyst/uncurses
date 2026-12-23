@@ -29,6 +29,10 @@ use diff::{Cells, MOVE, change_cost, first_difference, first_settled};
 /// three bytes, so fewer never pay.
 pub(super) const MIN_ERASE: usize = 4;
 
+/// The most cells a stretch of per-cell pens writes at once, which bounds
+/// the space one write reserves for its pen changes.
+const MAX_STRETCH: usize = 256;
+
 /// What the next stretch of a changed row becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Run {
@@ -38,9 +42,17 @@ enum Run {
     EraseRest(usize, Pen),
     /// An erase in place of this many blanks, which look like the pen.
     Erase(usize, Pen),
+    /// This many cells whose pen changes at every one.
+    Styled(usize),
     /// This many one-byte glyphs drawn with the pen.
     Ascii(usize, Pen),
-    /// One glyph on its own: a cluster, a scalar, or a glyph the edge cuts.
+    /// This many scalar glyphs, with their continuations, in the pen.
+    Scalars(usize, Pen),
+    /// This many glyphs, clusters among them, with their continuations,
+    /// in the pen.
+    Glyphs(usize, Pen),
+    /// One glyph on its own: a cluster, a scalar no run takes, or a glyph
+    /// the edge cuts.
     One,
 }
 
@@ -69,15 +81,36 @@ impl Renderer {
         D: Plane<RowDamage>,
     {
         let (scrolls, flow, level) = (self.scrolls(), self.flows(), self.level());
+        let profile = self.term.caps.profile;
+        let projected = &mut self.projected;
         let mut next = canvas.planes.view();
-        // Pens keep the colors they were painted with; the terminal gets them
-        // as the profile draws them.
-        if self.term.caps.profile != crate::color::Profile::TrueColor {
-            let profile = self.term.caps.profile;
-            self.projected.clear();
-            self.projected
-                .extend(next.pens.iter().map(|pen| pen.reduced(profile)));
-            next.pens = &self.projected;
+        if profile != crate::color::Profile::TrueColor {
+            // Most negotiated palettes never need conversion. Start a
+            // cache on the first lossy pen and keep only dirty spans hot.
+            let mut cached = (Pen::DEFAULT, Pen::DEFAULT);
+            for (y, span) in canvas
+                .damage
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.changed())
+            {
+                let row = y * usize::from(canvas.width);
+                for i in row + usize::from(span.lo)..row + usize::from(span.hi) {
+                    let pen = next.pens[i];
+                    if cached.0 != pen {
+                        cached = (pen, pen.reduced(profile));
+                    }
+                    if cached.1 != pen && projected.is_empty() {
+                        projected.extend_from_slice(next.pens);
+                    }
+                    if let Some(p) = projected.get_mut(i) {
+                        *p = cached.1;
+                    }
+                }
+            }
+            if !projected.is_empty() {
+                next.pens = projected;
+            }
         }
         let mut pass = Pass {
             next: &next,
@@ -124,6 +157,7 @@ impl Pass<'_> {
             }
         }
         self.flush();
+        self.keep_row_hashes();
     }
 
     /// Turn conservative damage into verified damage in place. Record
@@ -438,8 +472,20 @@ impl Pass<'_> {
                     self.term.erase_chars(&mut self.o, x, y, n, blank);
                     x + n
                 }
+                Run::Styled(n) => {
+                    self.paint_styled(x, y, row + x, n);
+                    x + n
+                }
                 Run::Ascii(n, pen) => {
                     self.paint(x, y, n, pen, Text::Ascii);
+                    x + n
+                }
+                Run::Scalars(n, pen) => {
+                    self.paint(x, y, n, pen, Text::Scalars);
+                    x + n
+                }
+                Run::Glyphs(n, pen) => {
+                    self.paint(x, y, n, pen, Text::Glyphs);
                     x + n
                 }
                 Run::One => self.draw_one(row, x, y),
@@ -471,17 +517,23 @@ impl Pass<'_> {
         if let Some(n) = self.erasable_blanks(row, x, hi) {
             return Run::Erase(n, self.next.pens[i]);
         }
-        // Only one-byte glyphs join a run, which stops where erasing the
-        // rest of the row may start.
+        // A run stops where erasing the rest of the row may start.
+        let stop = match tail {
+            Some((from, _)) if x < from => end.min(from),
+            _ => end,
+        };
+        if let Some(n) = self.styled_stretch(i, row + stop) {
+            return Run::Styled(n);
+        }
         if glyph.is_ascii() {
-            let stop = match tail {
-                Some((from, _)) if x < from => end.min(from),
-                _ => end,
-            };
             let (n, pen) = self.ascii_run(i, row + stop);
             return Run::Ascii(self.blank_break(i, n), pen);
         }
-        Run::One
+        match self.glyph_run(i, row + stop) {
+            Some((n, false)) => Run::Scalars(n, self.next.pens[i]),
+            Some((n, true)) => Run::Glyphs(n, self.next.pens[i]),
+            None => Run::One,
+        }
     }
 
     /// How many blanks of one erasable look from column `x` of row `row` an
@@ -525,6 +577,40 @@ impl Pass<'_> {
             draw = draw.min(1 + Rep::new(n as u16 - 1).map_or(0, Rep::encoded_len));
         }
         (erase < draw && self.term.known(i..i + n)).then_some(n)
+    }
+
+    /// How many cells from `i`, short of `end`, hold two or more glyphs
+    /// other than blanks, with their continuations, in the pen of the
+    /// first, and whether clusters are among them: a run one move and one
+    /// pen change draw. A cluster joins only where the terminal is sure to
+    /// draw it at the width the canvas measured, so the run ends where the
+    /// canvas says, whichever way rows past an uncertain one are drawn.
+    #[inline]
+    fn glyph_run(&self, i: usize, end: usize) -> Option<(usize, bool)> {
+        let (glyphs, pens) = (&self.next.glyphs, &self.next.pens);
+        let pen = pens[i];
+        let (mut n, mut count, mut clusters) = (0, 0, false);
+        while i + n < end {
+            let glyph = glyphs[i + n];
+            let width = usize::from(glyph.width());
+            let cluster = glyph.cluster_index().filter(|_| glyph != Glyph::UNKNOWN);
+            if width == 0
+                || glyph == Glyph::SPACE
+                || glyph == Glyph::UNKNOWN
+                || cluster.is_some_and(|index| self.term.flow && self.o.clusters.uncertain(index))
+                || pens[i + n] != pen
+                || i + n + width > end
+                || !glyphs[i + n + 1..i + n + width]
+                    .iter()
+                    .all(|g| g.is_continuation())
+            {
+                break;
+            }
+            clusters |= cluster.is_some();
+            n += width;
+            count += 1;
+        }
+        (count >= 2).then_some((n, clusters))
     }
 
     /// The length of the run of one-byte glyphs from cell `i`, short of
@@ -622,6 +708,59 @@ impl Pass<'_> {
             at += len - (MIN_ERASE - 1);
         }
         n
+    }
+
+    /// When the first pen recurs, expose each cell to the scheduler.
+    /// Otherwise leave the stretch as one operation (e.g. a gradient).
+    fn paint_styled(&mut self, x: usize, y: u16, i: usize, n: usize) {
+        let pens = &self.next.pens[i..i + n];
+        let mut wire = self
+            .wire()
+            .expect("styled stretches start with a known pen");
+        if pens[1..].contains(&pens[0]) {
+            for (k, &pen) in pens.iter().enumerate() {
+                wire = wire.for_cell(self.next.glyphs[i + k], pen);
+                self.paint(x + k, y, 1, wire, Text::Scalars);
+            }
+        } else {
+            let first = wire.for_cell(self.next.glyphs[i], pens[0]);
+            self.paint(x, y, n, first, Text::Styled);
+        }
+    }
+
+    /// How many cells from `i`, short of `end`, are narrow scalars whose
+    /// pen differs from the one before. A pair can still belong to the
+    /// runs on either side, so only three or more count. All pens, the
+    /// terminal's too, must fit in a word.
+    ///
+    /// A blank joins only when the cell after it neither continues its run,
+    /// which an erase or a repeat may take whole, nor is a glyph whose pen
+    /// has its look, which draws the two with one pen change.
+    #[inline]
+    fn styled_stretch(&self, i: usize, end: usize) -> Option<usize> {
+        let (glyphs, pens) = (&self.next.glyphs, &self.next.pens);
+        if i + 1 >= end || pens[i + 1] == pens[i] || !self.wire().is_some_and(|p| !p.in_table()) {
+            return None;
+        }
+        let fits = |x: usize| {
+            let glyph = glyphs[x];
+            glyph.width() == 1
+                && glyph.cluster_index().is_none()
+                && !pens[x].in_table()
+                && (glyph != Glyph::SPACE
+                    || x + 1 >= end
+                    || (pens[x + 1] != pens[x]
+                        && (glyphs[x + 1] == Glyph::SPACE || pens[x + 1].on_blank() != pens[x])))
+        };
+        if !fits(i) {
+            return None;
+        }
+        let mut n = 1;
+        let stop = end.min(i + MAX_STRETCH);
+        while i + n < stop && fits(i + n) && pens[i + n] != pens[i + n - 1] {
+            n += 1;
+        }
+        (n >= 3).then_some(n)
     }
 
     /// Draw the glyph at column `x` and return the column after it.
