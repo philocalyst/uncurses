@@ -3,7 +3,7 @@
 //! Every candidate is priced by the bytes it writes, from the encoded
 //! lengths of the typed sequences, and the cheapest wins.
 
-use crate::ansi::cursor::{Cha, Cub, Cud, Cuf, Cup, Cuu, Vpa};
+use crate::ansi::cursor::{Cbt, Cha, Cht, Cub, Cud, Cuf, Cup, Cuu, Hpa, Vpa};
 use crate::ansi::emit::{CSI_LEN, Emit, Writer, csi_len};
 use crate::renderer::Optimizations;
 
@@ -17,8 +17,15 @@ pub(crate) const TAB_STOP: u16 = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Moves {
     cha: bool,
+    hpa: bool,
     vpa: bool,
     bs: bool,
+    /// A tab moves to the next of the default stops, every eight columns,
+    /// or to the last column past the last of them.
+    pub(in crate::renderer) tabs: bool,
+    /// `CHT` and `CBT` move forward and back by tab stops.
+    cht: bool,
+    cbt: bool,
     /// The host may turn a line feed into a carriage return and a line
     /// feed, so a line feed neither keeps the column nor is sure to return
     /// the carriage.
@@ -38,8 +45,13 @@ impl Moves {
     pub fn new(optimizations: Optimizations, relative: bool) -> Self {
         Self {
             cha: optimizations.contains(Optimizations::CHA),
+            hpa: optimizations.contains(Optimizations::HPA),
             vpa: optimizations.contains(Optimizations::VPA) && !relative,
             bs: optimizations.contains(Optimizations::BS),
+            tabs: optimizations.contains(Optimizations::TABS),
+            // Both count default stops, which only `TABS` vouches for.
+            cht: optimizations.contains(Optimizations::TABS | Optimizations::CHT),
+            cbt: optimizations.contains(Optimizations::TABS | Optimizations::CBT),
             onlcr: optimizations.contains(Optimizations::ONLCR),
             relative,
         }
@@ -73,7 +85,7 @@ impl Moves {
                 best = (v + h, Step::Relative(false, vertical, horizontal));
             }
         }
-        if from_left || self.relative {
+        if from_left || self.relative || (self.tabs && x <= 8 * MAX_CONTROLS && best.0 > 2) {
             let (h, horizontal) = self.horizontal(0, x, width);
             let home = Cup::new(y, 0);
             if !self.relative && home.encoded_len() + h < best.0 {
@@ -96,7 +108,7 @@ impl Moves {
     /// The cheapest move within a row `width` columns wide, from column
     /// `from` to column `to`.
     #[inline]
-    pub fn horizontal(self, from: u16, to: u16, _width: u16) -> (usize, Option<Horizontal>) {
+    pub fn horizontal(self, from: u16, to: u16, width: u16) -> (usize, Option<Horizontal>) {
         use Horizontal::*;
         if from == to {
             return (0, None);
@@ -112,8 +124,81 @@ impl Moves {
         if to == 0 && 1 < best.0 {
             best = (1, Return);
         }
-        if self.cha && Cha(to).encoded_len() < best.0 {
-            best = (Cha(to).encoded_len(), Column(to));
+        // CHA and HPA name a column alike; either serves.
+        if (self.cha || self.hpa) && Cha(to).encoded_len() < best.0 {
+            let column = if self.cha { Column(to) } else { Position(to) };
+            best = (Cha(to).encoded_len(), column);
+        }
+        if self.tabs && to > from {
+            let last = width.saturating_sub(1);
+            let stop = |at: u16| (at | 7).saturating_add(1).min(last);
+            let limit = if self.cht { u16::MAX } else { MAX_CONTROLS };
+            // Tabs to the last stop at or before `to`: one per multiple of
+            // eight passed, and one more onto the last column when that is
+            // `to` and past the last multiple. Then forward.
+            let mut tabs = (to / 8 - from / 8).min(limit);
+            let mut at = if tabs == 0 {
+                from
+            } else {
+                (from / 8 + tabs) * 8
+            };
+            if to == last && at < last && tabs < limit && stop(at) == last {
+                (at, tabs) = (last, tabs + 1);
+            }
+            let rest = to - at;
+            let run = TabRun::new(tabs, self.cht);
+            let cost = run.cost()
+                + if rest > 0 {
+                    csi_len(u32::from(rest))
+                } else {
+                    0
+                };
+            if tabs > 0 && cost < best.0 {
+                best = (
+                    cost,
+                    Tabs {
+                        run,
+                        forward: rest,
+                        back: 0,
+                    },
+                );
+            }
+            // One tab more, past `to`, then back.
+            let past = stop(at);
+            if self.bs && tabs < limit && past > to && past - to <= MAX_CONTROLS {
+                let run = TabRun::new(tabs + 1, self.cht);
+                let cost = run.cost() + usize::from(past - to);
+                if cost < best.0 {
+                    best = (
+                        cost,
+                        Tabs {
+                            run,
+                            forward: 0,
+                            back: past - to,
+                        },
+                    );
+                }
+            }
+        }
+        // Back by stops to the last one at or before `to`, then forward.
+        if self.cbt && to < from && to / 8 < from.div_ceil(8) {
+            let stops = (from - 1) / 8 - to / 8 + 1;
+            let rest = to % 8;
+            let cost = csi_len(u32::from(stops))
+                + if rest > 0 {
+                    csi_len(u32::from(rest))
+                } else {
+                    0
+                };
+            if cost < best.0 {
+                best = (
+                    cost,
+                    BackTabs {
+                        stops,
+                        forward: rest,
+                    },
+                );
+            }
         }
         (best.0, Some(best.1))
     }
@@ -130,6 +215,13 @@ impl Moves {
         } else {
             (csi_len(u32::from(from - to)), Up(from - to))
         };
+        // A reverse index moves up a row in two bytes, and scrolls only at
+        // the top margin; the canvas leaves the margins at the screen's
+        // edges, so from below the first row it only moves. A band's rows
+        // may start above the screen, where no row is below the margin.
+        if from > to && from - to == 1 && !self.relative && 2 < best.0 {
+            best = (2, ReverseIndex);
+        }
         // Without ONLCR a line feed moves down and keeps the column.
         if to > from && !self.onlcr && to - from <= MAX_CONTROLS && usize::from(to - from) < best.0
         {
@@ -157,7 +249,62 @@ pub(crate) enum Horizontal {
     Backspace(u16),
     /// `CHA`.
     Column(u16),
+    /// `HPA`, for a terminal without `CHA`.
+    Position(u16),
     Return,
+    /// Forward by tab stops, then a move forward or backspaces.
+    Tabs {
+        run: TabRun,
+        forward: u16,
+        back: u16,
+    },
+    /// Back by `CBT` stops, then forward.
+    BackTabs {
+        stops: u16,
+        forward: u16,
+    },
+}
+
+/// Forward tab stops, written as tabs or as one `CHT`, whichever is
+/// shorter and allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TabRun {
+    stops: u16,
+    cht: bool,
+}
+
+impl TabRun {
+    /// `stops` tab stops, as a `CHT` when `cht` allows one and it is
+    /// shorter, or the stops are more than tabs are written for.
+    fn new(stops: u16, cht: bool) -> Self {
+        let cht = cht && (stops > MAX_CONTROLS || csi_len(u32::from(stops)) < usize::from(stops));
+        Self { stops, cht }
+    }
+
+    fn cost(self) -> usize {
+        if self.cht {
+            csi_len(u32::from(self.stops))
+        } else {
+            usize::from(self.stops)
+        }
+    }
+}
+
+// SAFETY: tabs up to `MAX_CONTROLS`, or one sequence within `CSI_LEN`.
+unsafe impl Emit for TabRun {
+    #[inline(always)]
+    fn max_len(&self) -> usize {
+        CSI_LEN
+    }
+
+    #[inline(always)]
+    fn emit(&self, w: &mut Writer<'_>) {
+        if self.cht {
+            Cht::new(self.stops).emit(w);
+        } else {
+            controls(w, b'\t', self.stops);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -166,6 +313,8 @@ pub(crate) enum Vertical {
     Up(u16),
     LineFeed(u16),
     Row(u16),
+    /// `ESC M`, up one row.
+    ReverseIndex,
 }
 
 /// `n` copies of a control byte, up to [`MAX_CONTROLS`], as one store.
@@ -201,10 +350,12 @@ unsafe impl Emit for Step {
     }
 }
 
-/// The longest horizontal step: one sequence, or backspaces.
-const HORIZONTAL_LEN: usize = CSI_LEN;
+/// The longest horizontal step: stops forward or back, then a forward move
+/// or backspaces.
+const HORIZONTAL_LEN: usize = 2 * CSI_LEN;
 
-// SAFETY: each arm writes one sequence within `CSI_LEN`, or backspaces.
+// SAFETY: each arm writes one sequence within `CSI_LEN`, or tabs and then
+// such a sequence or backspaces.
 unsafe impl Emit for Horizontal {
     #[inline(always)]
     fn max_len(&self) -> usize {
@@ -217,8 +368,18 @@ unsafe impl Emit for Horizontal {
             Self::Forward(n) => Cuf::new(n).emit(w),
             Self::Back(n) => Cub::new(n).emit(w),
             Self::Column(x) => Cha(x).emit(w),
+            Self::Position(x) => Hpa(x).emit(w),
             Self::Return => w.byte(b'\r'),
             Self::Backspace(n) => controls(w, 0x08, n),
+            Self::Tabs { run, forward, back } => {
+                run.emit(w);
+                Cuf::new(forward).emit(w);
+                controls(w, 0x08, back);
+            }
+            Self::BackTabs { stops, forward } => {
+                Cbt::new(stops).emit(w);
+                Cuf::new(forward).emit(w);
+            }
         }
     }
 }
@@ -237,6 +398,7 @@ unsafe impl Emit for Vertical {
             Self::Up(n) => Cuu::new(n).emit(w),
             Self::LineFeed(n) => controls(w, b'\n', n),
             Self::Row(y) => Vpa(y).emit(w),
+            Self::ReverseIndex => w.array(*b"\x1bM"),
         }
     }
 }
@@ -385,6 +547,39 @@ mod tests {
             to_vec(&cooked.step(false, (10, 3), (10, 5), 80).1),
             b"\x1b[2B"
         );
+        let tabs = Moves::new(
+            Optimizations::xterm() | Optimizations::TABS | Optimizations::BS,
+            false,
+        );
+        assert_eq!(
+            to_vec(&tabs.step(false, (7, 0), (32, 0), 160).1),
+            b"\t\t\t\t"
+        );
+        assert_eq!(
+            to_vec(&tabs.step(false, (33, 0), (39, 0), 160).1),
+            b"\t\x08"
+        );
+        assert_eq!(
+            to_vec(&tabs.step(false, (41, 0), (55, 0), 160).1),
+            b"\t\t\x08"
+        );
+        assert_eq!(
+            to_vec(&tabs.step(false, (79, 23), (8, 0), 80).1),
+            b"\x1b[H\t"
+        );
+        assert_eq!(to_vec(&tabs.step(false, (79, 3), (8, 3), 80).1), b"\r\t");
+        let cooked = Moves::new(Optimizations::TABS | Optimizations::ONLCR, false);
+        assert_eq!(
+            to_vec(&cooked.step(false, (79, 3), (8, 4), 80).1),
+            b"\r\n\t"
+        );
+        assert_eq!(
+            to_vec(&tabs.step(false, (65529, 3), (65533, 3), 65535).1),
+            b"\t\x08"
+        );
+        // The last stop is the last column.
+        assert_eq!(to_vec(&tabs.step(false, (72, 0), (78, 0), 80).1), b"\t\x08");
+        assert_eq!(to_vec(&moves.step(false, (4, 7), (0, 6), 80).1), b"\x1bM\r");
         let vpa = Moves::new(Optimizations::modern(), false);
         assert_eq!(to_vec(&vpa.step(false, (4, 40), (4, 5), 80).1), b"\x1b[6d");
     }

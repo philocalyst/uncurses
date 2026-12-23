@@ -548,7 +548,7 @@ fn a_log_that_grows_by_a_line_scrolls_its_region() {
         (
             Optimizations::default(),
             &b"\x1b[m\x1b[H\x1b[M\x1b[11H\x1b[L"[..],
-            &b"\x1b[m\x1b[A\r\x1b[M\x1b[H\x1b[L"[..],
+            &b"\x1b[m\x1bM\r\x1b[M\x1b[H\x1b[L"[..],
         ),
         (
             Optimizations::default().difference(Optimizations::IL_DL),
@@ -596,6 +596,32 @@ fn repeated_rows_still_find_their_distance() {
     h.assert_shown("repeated rows");
 }
 
+/// The whole screen scrolls a row by a line feed on its last row, or a
+/// reverse index on its first, where the row it opens is drawn next.
+#[test]
+fn the_whole_screen_scrolls_from_its_edges() {
+    const WORDS: [&str; 23] = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliett", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo",
+        "sierra", "tango", "uniform", "victor", "whiskey",
+    ];
+    let mut h = Harness::new(20, 12);
+    let paint = |h: &mut Harness, shift: usize| {
+        for y in 0..12 {
+            let n = usize::from(y) + shift;
+            let row = format!("{} {}", WORDS[n % 23], WORDS[n * 7 % 23]);
+            h.canvas.fill(0, y, 20, Glyph::SPACE, Pen::DEFAULT);
+            h.canvas.put_str(0, y, &row, Pen::DEFAULT);
+        }
+        h.render().to_vec()
+    };
+    paint(&mut h, 10);
+    assert_eq!(paint(&mut h, 11), b"\r\nwhiskey quebec");
+    h.assert_shown("up");
+    assert_eq!(paint(&mut h, 10), b"\x1b[H\x1bMkilo bravo");
+    h.assert_shown("down");
+}
+
 #[test]
 fn repeating_rows_scroll_by_the_shortest_distance() {
     // Rows that repeat every three match at distances 1, 4, -2, and more;
@@ -615,8 +641,8 @@ fn repeating_rows_scroll_by_the_shortest_distance() {
     let bytes = h.render().to_vec();
     h.assert_shown("repeating rows");
     let text = String::from_utf8_lossy(&bytes);
-    // One line deleted at the top moves every row up by one.
-    assert!(text.starts_with("\x1b[H\x1b[M"), "{text:?}");
+    // A line feed on the last row moves every row up by one.
+    assert!(text.starts_with("\r\n"), "{text:?}");
 }
 
 #[test]
@@ -982,7 +1008,7 @@ fn periodic_rows_scroll_by_one() {
     let bytes = h.render().to_vec();
     h.assert_shown("periodic");
     assert!(
-        bytes.starts_with(b"\x1b[H\x1b[M"),
+        bytes.starts_with(b"\r\n"),
         "{:?}",
         String::from_utf8_lossy(&bytes)
     );
@@ -1271,6 +1297,14 @@ fn a_run_stops_for_the_blanks_that_end_the_row() {
     h.canvas.put_str(0, 0, "hello", Pen::DEFAULT);
     assert_eq!(h.render(), b"\rhello\x1b[K");
     h.assert_shown("tail");
+    // A blank unchanged where the tail starts goes with the rest, erased
+    // from where the run leaves the cursor rather than stepped past.
+    h.canvas.put_str(0, 0, "abcdefgh ijk", Pen::DEFAULT);
+    h.render();
+    h.canvas.clear();
+    h.canvas.put_str(0, 0, "ABCDEFGH", Pen::DEFAULT);
+    assert_eq!(h.render(), b"\rABCDEFGH\x1b[K");
+    h.assert_shown("tail from the cursor");
 }
 
 /// Changed blanks inside a row are erased when that beats printing them,
@@ -1292,6 +1326,23 @@ fn blanks_inside_a_row_take_the_cheapest_form() {
         assert_eq!(h.render(), expected, "{optimizations:?}");
         h.assert_shown("inner blanks");
     }
+}
+
+/// With default tab stops, a move forward takes tabs, and one tab past the
+/// column and a backspace when that is shorter.
+#[test]
+fn tabs_move_forward_to_the_stops() {
+    let mut h = Harness::new(160, 2);
+    h.renderer.set_optimizations(
+        Optimizations::xterm() | Optimizations::TABS | Optimizations::BS | Optimizations::ONLCR,
+    );
+    h.canvas.put_str(0, 0, &"x".repeat(160), Pen::DEFAULT);
+    h.render();
+    for x in [7, 32, 39, 55, 158] {
+        h.canvas.put_str(x, 0, "y", Pen::DEFAULT);
+    }
+    assert_eq!(h.render(), b"\r\t\x08y\t\t\ty\t\x08y\t\t\x08y\x1b[102Cy");
+    h.assert_shown("tabs");
 }
 
 /// The frame keeps looks: a color change the profile cannot show changes
@@ -1698,13 +1749,14 @@ fn typing_into_a_line_shifts_the_rest() {
 #[test]
 fn shifts_are_found_past_blanks_and_chance_matches() {
     for (before, after, expected) in [
-        // The first changed cell is a blank in the frame each shift reads.
+        // The first changed cell is a blank in the frame each shift reads;
+        // the cursor returns and prints "ab" again, cheaper than a move.
         (
             "ab cdefghijklmnop",
             "abX cdefghijklmnop",
-            &b"\x1b[3G\x1b[@X"[..],
+            &b"\rab\x1b[@X"[..],
         ),
-        ("abX cdefghijklmnop", "ab cdefghijklmnop ", b"\x1b[3G\x1b[P"),
+        ("abX cdefghijklmnop", "ab cdefghijklmnop ", b"\rab\x1b[P"),
         // "word" takes "lowered_" before it; its "o" matches one by chance.
         (
             "  *counts.entry(word).or_insert(0) += 1;",
@@ -1764,7 +1816,7 @@ fn sparse_colors_change_once_per_column_and_finish_in_row_order() {
     let mut h = Harness::new(20, 3);
     h.onlcr = false;
     h.renderer
-        .set_optimizations(Optimizations::xterm() | Optimizations::BS);
+        .set_optimizations(Optimizations::xterm() | Optimizations::TABS | Optimizations::BS);
     let red = h.canvas.pen(&Style::new().fg(Color::Red));
     let green = h.canvas.pen(&Style::new().fg(Color::Green));
     h.render();
@@ -1772,9 +1824,9 @@ fn sparse_colors_change_once_per_column_and_finish_in_row_order() {
         h.canvas.put_str(0, y, "a", red);
         h.canvas.put_str(8, y, "b", green);
     }
-    // Six literals, ten SGR bytes, and fourteen bytes of motion. Several
+    // Six literals, ten SGR bytes, and eleven bytes of motion. Several
     // orders within a column have this cost.
-    assert_eq!(h.render().len(), 30);
+    assert_eq!(h.render().len(), 27);
     h.assert_shown("two columns");
     // The next glyph needs neither a move nor a pen change.
     h.canvas.put_str(9, 2, "c", green);
@@ -1836,6 +1888,29 @@ fn a_reused_palette_can_cost_less_than_one_pen_change_per_cell() {
     let bytes = h.render();
     assert_eq!(bytes.iter().filter(|&&b| b == b'm').count(), 2);
     h.assert_shown("two interleaved colors");
+}
+
+#[test]
+fn a_changed_gap_invalidates_a_cached_approach() {
+    let mut h = Harness::new(40, 2);
+    h.renderer
+        .set_optimizations(Optimizations::TABS | Optimizations::ONLCR);
+    h.render();
+    for x in [9, 17, 25] {
+        h.canvas.put_str(x, 0, "a", Pen::DEFAULT);
+    }
+    assert_eq!(h.render(), b"\t a\t a\t a");
+    let red = h.canvas.pen(&Style::new().fg(Color::Red));
+    h.canvas.put_str(8, 0, "!", red);
+    h.render();
+    h.out.clear();
+    h.renderer.place_cursor(&h.canvas, &mut h.out, 0, 0);
+    h.feed();
+    for x in [9, 17, 25] {
+        h.canvas.put_str(x, 0, "b", Pen::DEFAULT);
+    }
+    h.render();
+    h.assert_shown("the first tab stop now has its own pen");
 }
 
 #[test]
@@ -1909,8 +1984,9 @@ fn a_return_move_beats_pinning_the_last_mark() {
     h.renderer.set_placement(Placement::Shared);
     h.canvas.unpaint();
     h.vt.process(&[b'#'; 400]);
-    h.renderer
-        .set_optimizations(Optimizations::BS | Optimizations::CHA | Optimizations::VPA);
+    h.renderer.set_optimizations(
+        Optimizations::BS | Optimizations::TABS | Optimizations::CHA | Optimizations::VPA,
+    );
     h.renderer.reset_pen(&mut h.out);
     h.renderer.place_cursor(&h.canvas, &mut h.out, 0, 0);
     h.feed();
@@ -1918,9 +1994,9 @@ fn a_return_move_beats_pinning_the_last_mark() {
     for (x, y) in [(3, 2), (37, 2), (4, 3), (25, 3), (15, 4), (24, 4)] {
         h.canvas.put_str(x, y, "x", pen);
     }
-    // Visiting the last mark early and returning to where row order ends
-    // is cheaper than ending on it.
-    assert_eq!(h.render().len(), 52);
+    // The independent subset solver in render_routes prices the cheapest
+    // path ending at the last mark at 48 bytes. A return saves two.
+    assert_eq!(h.render().len(), 46);
     h.assert_shown("free final mark");
     assert_eq!(h.vt.screen().cursor_position(), (4, 25));
     h.canvas.put_str(25, 4, "!", pen);

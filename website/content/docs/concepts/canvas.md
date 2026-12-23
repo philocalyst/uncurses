@@ -60,10 +60,12 @@ with, and, with `History::Retained`, what every cell shows. It compares the
 canvas with that image and writes the cheapest bytes that make them agree:
 
 - The cursor moves by whichever is shortest: an absolute move, a carriage
-  return and line feeds, a relative move, a backspace, or a column or row
-  address.
-- When frames are presented at once, rows that moved together scroll into
-  place with line inserts and deletes or a scroll region.
+  return and line feeds, a relative move, a backspace, a column or row
+  address, or tab stops.
+- Rows that moved together scroll into place with line inserts and deletes,
+  a scroll region, or line feeds and reverse indexes at the screen's edges.
+  A scroll that leaves rows to repair is used only when frames are presented
+  at once.
 - A row whose text shifted sideways, as when you type into the middle of a
   line, shifts with character inserts or deletes, and only what still
   differs is drawn.

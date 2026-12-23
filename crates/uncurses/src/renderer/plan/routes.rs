@@ -138,6 +138,11 @@ impl Batch {
         self.runs.last().map(|r| r.stroke.pen)
     }
 
+    /// Where the last stroke leaves the cursor, column and row.
+    pub fn last_exit(&self) -> Option<(u16, u16)> {
+        self.runs.last().map(|r| (r.stroke.end, r.stroke.y))
+    }
+
     #[inline]
     pub fn push(&mut self, term: &mut Term, out: &mut Out<'_>, next: &View<'_>, stroke: Stroke) {
         let row = usize::from(stroke.y) * term.w();
@@ -275,7 +280,7 @@ impl Route<'_> {
 }
 
 impl Prefix {
-    /// Land at the target, the old column, or the first. Printable
+    /// Land at the target, the old column, or a tab stop. Printable
     /// suffixes are priced in UTF-8 bytes on either side of the SGR.
     #[inline(always)]
     fn approach(
@@ -294,7 +299,8 @@ impl Prefix {
         if best.0 == 0 || self == Self::default() {
             return best;
         }
-        for at in [a.x, 0] {
+        let stop = if moves.tabs { x & !7 } else { 0 };
+        for at in [a.x, stop] {
             if let Some((bytes, split)) = self.landing(x, at, consecutive)
                 && bytes <= best.0
             {
@@ -309,9 +315,11 @@ impl Prefix {
 }
 
 impl Term {
-    /// Placing a caret is an approach with no following stroke and no
-    /// pen change. Read what is on screen, even if the caller has already
-    /// started painting the next frame.
+    /// Move the cursor to `(x, y)`, finishing by printing again what the
+    /// terminal shows before it where that is cheaper: an approach with no
+    /// following stroke and no pen change, as for a caret or an edit. Read
+    /// what is on screen, even if the caller has already started painting
+    /// the next frame.
     pub(crate) fn place(&mut self, out: &mut Out<'_>, x: u16, y: u16) {
         if self.cursor == (Cursor::At { x, y }) {
             return;

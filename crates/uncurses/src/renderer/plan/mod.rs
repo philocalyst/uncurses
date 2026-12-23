@@ -14,9 +14,11 @@ pub(super) mod routes;
 mod scroll;
 mod shift;
 
+pub(crate) use scroll::Scrolls;
+
 use super::canvas::{Canvas, Span, View};
 use super::renderer::{Renderer, Scratch};
-use super::term::{MIN_REPEAT, Out, Stroke, Term, Text};
+use super::term::{Cursor, MIN_REPEAT, Out, Stroke, Term, Text};
 use super::{Glyph, Pen};
 use crate::ansi::screen::{Ech, Rep};
 use crate::renderer::Optimizations;
@@ -30,9 +32,10 @@ pub(super) const MIN_ERASE: usize = 4;
 /// What the next stretch of a changed row becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Run {
-    /// An erase from here to the end of the row, leaving blanks that look
-    /// like the pen.
-    EraseRest(Pen),
+    /// An erase to the end of the row, leaving blanks that look like the
+    /// pen, from here or from any column back to where the row's blank tail
+    /// starts.
+    EraseRest(usize, Pen),
     /// An erase in place of this many blanks, which look like the pen.
     Erase(usize, Pen),
     /// This many one-byte glyphs drawn with the pen.
@@ -65,7 +68,7 @@ impl Renderer {
         P: Plane<Pen>,
         D: Plane<RowDamage>,
     {
-        let (scroll, flow, level) = (self.scroll_allowed(), self.flows(), self.level());
+        let (scrolls, flow, level) = (self.scrolls(), self.flows(), self.level());
         let mut next = canvas.planes.view();
         // Pens keep the colors they were painted with; the terminal gets them
         // as the profile draws them.
@@ -88,7 +91,7 @@ impl Renderer {
             scratch: &mut self.scratch,
             flow,
         };
-        pass.run(level, scroll);
+        pass.run(level, scrolls);
     }
 }
 
@@ -103,14 +106,14 @@ impl Pass<'_> {
         usize::from(self.term.height)
     }
 
-    fn run(&mut self, level: fearless_simd::Level, scroll: bool) {
+    fn run(&mut self, level: fearless_simd::Level, scrolls: Scrolls) {
         let changed = fearless_simd::dispatch!(level, s => self.refine(s));
         if changed == 0 {
             return;
         }
         if changed > 1 {
-            if scroll {
-                self.scroll_moved_rows(changed);
+            if scrolls != Scrolls::None {
+                self.scroll_moved_rows(changed, scrolls);
             }
             self.erase_blank_bottom();
         }
@@ -371,6 +374,16 @@ impl Pass<'_> {
         self.scratch.batch.last_pen().or(self.term.pen)
     }
 
+    /// Where the cursor stands once the queued strokes are drawn, column
+    /// and row, when known.
+    #[inline]
+    fn exit(&self) -> Option<(u16, u16)> {
+        self.scratch.batch.last_exit().or(match self.term.cursor {
+            Cursor::At { x, y } => Some((x, y)),
+            _ => None,
+        })
+    }
+
     #[inline]
     fn paint(&mut self, x: usize, y: u16, n: usize, pen: Pen, text: Text) {
         let stroke = Stroke {
@@ -405,9 +418,19 @@ impl Pass<'_> {
     ) -> usize {
         while x < end {
             x = match self.classify(row, x, end, hi, tail) {
-                Run::EraseRest(blank) => {
+                Run::EraseRest(from, blank) => {
                     self.flush();
-                    self.term.erase_right(&mut self.o, x, y, blank);
+                    // Any column from where the blank tail starts erases
+                    // the same; the cursor may stand on one already.
+                    let at = match self.term.cursor {
+                        Cursor::At { x: c, y: cy }
+                            if cy == y && (from..x).contains(&usize::from(c)) =>
+                        {
+                            usize::from(c)
+                        }
+                        _ => x,
+                    };
+                    self.term.erase_right(&mut self.o, at, y, blank);
                     return self.w();
                 }
                 Run::Erase(n, blank) => {
@@ -440,17 +463,22 @@ impl Pass<'_> {
         let i = row + x;
         if let Some((from, blank)) = tail
             && x >= from
-            && self.erase_rest_pays(row, x, hi)
+            && self.erase_rest_pays(row, from, x, hi)
         {
-            return Run::EraseRest(blank);
+            return Run::EraseRest(from, blank);
         }
         let glyph = self.next.glyphs[i];
         if let Some(n) = self.erasable_blanks(row, x, hi) {
             return Run::Erase(n, self.next.pens[i]);
         }
-        // Only one-byte glyphs join a run.
+        // Only one-byte glyphs join a run, which stops where erasing the
+        // rest of the row may start.
         if glyph.is_ascii() {
-            let (n, pen) = self.ascii_run(i, row + end);
+            let stop = match tail {
+                Some((from, _)) if x < from => end.min(from),
+                _ => end,
+            };
+            let (n, pen) = self.ascii_run(i, row + stop);
             return Run::Ascii(self.blank_break(i, n), pen);
         }
         Run::One
@@ -623,14 +651,22 @@ impl Pass<'_> {
         end
     }
 
-    /// Whether erasing the rest of the row from column `x` costs less than
-    /// drawing what still changes in `x..hi`, a blank a byte and a move
-    /// between stretches.
-    fn erase_rest_pays(&self, row: usize, x: usize, hi: usize) -> bool {
+    /// Whether erasing the rest of the row from column `x`, or from the
+    /// cursor where it stands in the blank tail that starts at `from`, costs
+    /// less than drawing what still changes in `x..hi`: a blank a byte, a
+    /// move between stretches, and crossing to `x` from such a cursor.
+    fn erase_rest_pays(&self, row: usize, from: usize, x: usize, hi: usize) -> bool {
         if !self.term.known(row + x..row + self.w()) {
             return false;
         }
-        let cost = change_cost(self.next, &self.term.shown, row + x..row + hi, MOVE, 3);
+        let y = row / self.w();
+        let lead = match self.exit() {
+            Some((cx, cy)) if usize::from(cy) == y && (from..x).contains(&usize::from(cx)) => {
+                (x - usize::from(cx)).min(MOVE)
+            }
+            _ => 0,
+        };
+        let cost = lead + change_cost(self.next, &self.term.shown, row + x..row + hi, MOVE, 3);
         // On a tie EL at column zero also puts us in position for a
         // bare LF when the row below starts with another change.
         cost > 3
