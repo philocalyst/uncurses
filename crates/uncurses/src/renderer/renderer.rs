@@ -45,6 +45,10 @@ pub enum Placement {
     /// never cleared; only painted cells are drawn, and only cells the
     /// renderer drew are erased or moved.
     Shared,
+    /// A band of rows from the cursor down, in the normal buffer: addressed
+    /// relative to the cursor, so the scrollback above and the prompt after
+    /// survive.
+    Inline,
 }
 
 /// How far the renderer trusts its picture of the terminal.
@@ -86,12 +90,15 @@ struct Options {
     sync: bool,
     external_sync: bool,
     scroll: bool,
+    reset: bool,
     cursor_visible: bool,
 }
 
 /// Buffers a render reuses, so a steady stream of frames allocates nothing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Scratch {
+    /// Reusable space for scheduling independent writes.
+    pub(super) batch: super::plan::routes::Batch,
     /// Shown rows by hash, sorted.
     pub shown_rows: Vec<(u64, u16)>,
     /// Votes per scroll distance.
@@ -125,6 +132,7 @@ pub struct Renderer {
     /// only the terminal can name.
     walked: Option<Position>,
     /// A band's cursor and reach, kept while the frame is fullscreen.
+    parked: Option<(Cursor, u16)>,
     /// Pens as the color profile draws them, kept only once some pen
     /// needs converting.
     pub(crate) projected: Vec<Pen>,
@@ -156,10 +164,12 @@ impl Renderer {
                 sync: false,
                 external_sync: false,
                 scroll: true,
+                reset: false,
                 cursor_visible: false,
             },
             resting: None,
             walked: None,
+            parked: None,
             projected: Vec::new(),
             scratch: Scratch::default(),
         }
@@ -190,6 +200,13 @@ impl Renderer {
             pens: &canvas.atlas.pens,
             clusters: &canvas.atlas.clusters,
         };
+        // A band that gave up rows blanks them and whatever lies below.
+        if self.term.band()
+            && self.known != Known::Nothing
+            && was.is_some_and(|was| was.size.height > canvas.height())
+        {
+            self.term.erase_below(&mut o, canvas.height(), Pen::DEFAULT);
+        }
         let cleared = self.settle(&mut o, canvas.width(), canvas.height());
         if self.known != Known::Exact {
             canvas.damage_all();
@@ -199,8 +216,29 @@ impl Renderer {
             History::Retained => self.encode_retained(canvas, out, cleared),
             History::Damage => self.encode_damage(canvas, out, cleared),
         }
+        let mut o = Out {
+            bytes: out,
+            pens: &canvas.atlas.pens,
+            clusters: &canvas.atlas.clusters,
+        };
+        // A band holds every row it manages, and rests on its last after
+        // changing size.
+        if self.term.band()
+            && canvas.height() > 0
+            && (resized || self.last.is_none() || !self.term.holds(canvas.height() - 1))
+        {
+            self.term.move_to(&mut o, 0, canvas.height() - 1, false);
+        }
         if let Some(pos) = resting {
-            self.rest_at(&canvas.atlas, out, pos.x, pos.y, true);
+            self.rest_at(&canvas.atlas, out, pos.x, pos.y, Approach::Retrace);
+        }
+        if self.options.reset && out.len() != body {
+            let mut o = Out {
+                bytes: out,
+                pens: &canvas.atlas.pens,
+                clusters: &canvas.atlas.clusters,
+            };
+            self.term.set_pen(&mut o, Pen::DEFAULT);
         }
         if frame.close(out, body, resized) {
             self.last = Some(canvas.size());
@@ -275,28 +313,37 @@ impl Renderer {
         y: u16,
     ) {
         if x < canvas.width && y < canvas.height {
-            let current = self.known == Known::Exact
-                && self.drawn == Some(Drawn::of(canvas.width, canvas.height, &canvas.atlas));
-            self.rest_at(&canvas.atlas, out, x, y, current);
+            let approach = self.approach(canvas, Approach::Retrace);
+            self.rest_at(&canvas.atlas, out, x, y, approach);
         }
     }
 
-    /// Leave the cursor at `(x, y)`. With `current`, the image is of the
-    /// canvas as it is and nothing since has cast doubt on it, so a cluster
-    /// the terminal may draw at another width can be walked past.
-    fn rest_at(&mut self, atlas: &Atlas, out: &mut Vec<u8>, x: u16, y: u16, current: bool) {
+    /// How far a cursor move may lean on the image of what the terminal
+    /// shows: no further than `wanted`, and not at all unless the image is
+    /// of `canvas` as it is and nothing since has cast doubt on it.
+    fn approach<G, P, D>(&self, canvas: &Canvas<G, P, D>, wanted: Approach) -> Approach {
+        let current = self.known == Known::Exact
+            && self.drawn == Some(Drawn::of(canvas.width, canvas.height, &canvas.atlas));
+        if current { wanted } else { Approach::Move }
+    }
+
+    /// Leave the cursor at `(x, y)` as `approach` allows.
+    fn rest_at(&mut self, atlas: &Atlas, out: &mut Vec<u8>, x: u16, y: u16, approach: Approach) {
         let mut o = Out {
             bytes: out,
             pens: &atlas.pens,
             clusters: &atlas.clusters,
         };
         self.walked = None;
-        let walk = current
-            .then(|| self.term.uncertain_before(&atlas.clusters, x, y))
-            .flatten();
+        let walk = match approach {
+            Approach::Move => None,
+            Approach::Retrace => self.term.uncertain_before(&atlas.clusters, x, y),
+        };
         if let Some(from) = walk {
             self.term.walk(&mut o, from, x, y);
             self.walked = Some(Position::new(x, y));
+        } else if approach == Approach::Retrace {
+            self.term.place(&mut o, x, y);
         } else {
             self.term.move_to(&mut o, x, y, false);
         }
@@ -340,8 +387,8 @@ impl Renderer {
         }
     }
 
-    /// Note that something else moved the cursor, so the next move is
-    /// absolute.
+    /// Note that something else moved the cursor. A screen's next move is
+    /// absolute; a band takes the cursor's row as its first.
     pub fn invalidate_tracked_cursor(&mut self) {
         self.term.cursor = Cursor::Unknown;
     }
@@ -381,9 +428,13 @@ impl Renderer {
 
     /// Forget what the terminal shows, as after something else wrote to it.
     /// The next frame clears it, unless it is shared, and draws everything.
+    /// A screen forgets the cursor too; a band keeps it, since the cursor is
+    /// how it finds its first row.
     pub fn invalidate(&mut self) {
         self.known = Known::Nothing;
-        self.term.cursor = Cursor::Unknown;
+        if !self.term.band() {
+            self.term.cursor = Cursor::Unknown;
+        }
         self.term.pen = None;
     }
 
@@ -411,15 +462,27 @@ impl Renderer {
     // --- Settings --------------------------------------------------------
 
     /// Choose where frames go. A change forgets what the terminal shows.
+    /// The terminal keeps the normal buffer's cursor across a switch to the
+    /// alternate screen, so a band left for fullscreen picks up where it
+    /// was when it comes back.
     pub fn set_placement(&mut self, placement: Placement) {
         if self.placement() == placement {
             return;
         }
-        self.term.set_addressing(match placement {
-            Placement::Fullscreen => Addressing::Screen,
-            Placement::Shared => Addressing::Shared,
-        });
+        if let Addressing::Band { reached } = self.term.addressing {
+            self.parked = Some((self.term.cursor, reached));
+        }
+        let (addressing, cursor) = match placement {
+            Placement::Fullscreen => (Addressing::Screen, Cursor::Unknown),
+            Placement::Shared => (Addressing::Shared, Cursor::Unknown),
+            Placement::Inline => {
+                let (cursor, reached) = self.parked.take().unwrap_or((Cursor::Unknown, 1));
+                (Addressing::Band { reached }, cursor)
+            }
+        };
+        self.term.set_addressing(addressing);
         self.invalidate();
+        self.term.cursor = cursor;
         self.walked = None;
     }
 
@@ -428,6 +491,7 @@ impl Renderer {
         match self.term.addressing {
             Addressing::Screen => Placement::Fullscreen,
             Addressing::Shared => Placement::Shared,
+            Addressing::Band { .. } => Placement::Inline,
         }
     }
 
@@ -481,9 +545,12 @@ impl Renderer {
     /// Choose the sequences the terminal supports beyond cursor addressing.
     ///
     /// [`BCE`](Optimizations::BCE) erases colored blanks,
-    /// [`ECH`](Optimizations::ECH) blanks inside a row, and
-    /// [`CSR`](Optimizations::CSR) with [`SU_SD`](Optimizations::SU_SD), or
-    /// [`IL_DL`](Optimizations::IL_DL), scroll.
+    /// [`ECH`](Optimizations::ECH) blanks inside a row,
+    /// [`CHA`](Optimizations::CHA), [`VPA`](Optimizations::VPA) and
+    /// [`BS`](Optimizations::BS) move, and [`CSR`](Optimizations::CSR) with
+    /// [`SU_SD`](Optimizations::SU_SD), or [`IL_DL`](Optimizations::IL_DL),
+    /// scroll. With [`ONLCR`](Optimizations::ONLCR) a line feed also returns
+    /// the carriage, as in cooked mode.
     pub fn set_optimizations(&mut self, optimizations: Optimizations) {
         self.term.set_optimizations(optimizations);
     }
@@ -542,6 +609,12 @@ impl Renderer {
         self.options.scroll = enabled;
     }
 
+    /// Return the terminal to the default pen after each frame that wrote
+    /// something.
+    pub fn set_reset_style(&mut self, enabled: bool) {
+        self.options.reset = enabled;
+    }
+
     /// Note whether the terminal cursor is visible. A visible cursor is
     /// hidden around each unsynchronized frame so it does not dance across
     /// the cells; set this only when it is true, or the frame turns the
@@ -561,12 +634,24 @@ impl Renderer {
     }
 
     pub(crate) fn scroll_allowed(&self) -> bool {
-        self.options.scroll && (self.options.sync || self.options.external_sync)
+        self.options.scroll
+            && (self.options.sync || self.options.external_sync)
+            && !self.term.band()
     }
 
     pub(crate) fn flows(&self) -> bool {
         self.term.flow && self.options.drift == Drift::Flow
     }
+}
+
+/// How a cursor move may use the image of what the terminal shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Approach {
+    /// Control sequences only.
+    Move,
+    /// Also finish a move by writing shown cells again where that is
+    /// cheaper, which only a frame just drawn can be sure of.
+    Retrace,
 }
 
 fn clamp(pos: Position, size: Size) -> Position {

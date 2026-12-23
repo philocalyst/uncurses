@@ -7,13 +7,14 @@
 
 mod damage;
 mod diff;
+mod path;
+pub(super) mod routes;
 mod scroll;
 
 use super::canvas::{Canvas, Span, View};
 use super::renderer::{Renderer, Scratch};
 use super::term::{Out, Stroke, Term, Text};
 use super::{Glyph, Pen};
-use crate::ansi::cursor::Cup;
 use crate::ansi::screen::Ech;
 use crate::renderer::Optimizations;
 use crate::renderer::{Plane, RowDamage};
@@ -116,6 +117,7 @@ impl Pass<'_> {
                 self.render_row(y, span);
             }
         }
+        self.flush();
     }
 
     /// Turn conservative damage into verified damage in place. Record
@@ -284,6 +286,7 @@ impl Pass<'_> {
 
     /// Repaint row `y` from column `from` and let the terminal lay it out.
     fn repaint_tail(&mut self, y: u16, from: usize) {
+        self.flush();
         let row = usize::from(y) * self.w();
         let (end, blank) = match self
             .blank_tail(row)
@@ -333,6 +336,13 @@ impl Pass<'_> {
         }
     }
 
+    /// Scheduling preserves the exit pen, which subsequent operations
+    /// can use even before the queued strokes are drawn.
+    #[inline]
+    fn wire(&self) -> Option<Pen> {
+        self.scratch.batch.last_pen().or(self.term.pen)
+    }
+
     #[inline]
     fn paint(&mut self, x: usize, y: u16, n: usize, pen: Pen, text: Text) {
         let stroke = Stroke {
@@ -342,7 +352,15 @@ impl Pass<'_> {
             pen,
             text,
         };
-        self.term.paint(&mut self.o, self.next, stroke);
+        self.scratch
+            .batch
+            .push(self.term, &mut self.o, self.next, stroke);
+    }
+
+    /// Commit outstanding writes before a structural edit or frame end.
+    #[inline]
+    pub(super) fn flush(&mut self) {
+        self.scratch.batch.flush(self.term, &mut self.o, self.next);
     }
 
     /// Draw the changed columns `x..end`, every one of which differs but
@@ -360,10 +378,12 @@ impl Pass<'_> {
         while x < end {
             x = match self.classify(row, x, end, hi, tail) {
                 Run::EraseRest(blank) => {
+                    self.flush();
                     self.term.erase_right(&mut self.o, x, y, blank);
                     return self.w();
                 }
                 Run::Erase(n, blank) => {
+                    self.flush();
                     self.term.erase_chars(&mut self.o, x, y, n, blank);
                     x + n
                 }
@@ -435,7 +455,10 @@ impl Pass<'_> {
             return None;
         }
         let follow = if x + n < hi {
-            Cup::new((row / w) as u16, (x + n) as u16).encoded_len()
+            let moves = self.term.caps.moves;
+            moves
+                .horizontal(x as u16, (x + n) as u16, self.term.width)
+                .0
         } else {
             0
         };
@@ -483,7 +506,7 @@ impl Pass<'_> {
         if glyph != Glyph::SPACE {
             return (run(first), first);
         }
-        let wire = self.term.pen;
+        let wire = self.wire();
         if let Some(pen) = wire.filter(|p| p.draws(glyph, first)) {
             return (run(pen), pen);
         }
