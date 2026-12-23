@@ -15,10 +15,10 @@ use uncurses::buffer::{Bounded, SurfaceMut};
 use uncurses::cell::Cell;
 use uncurses::color::Color;
 use uncurses::event::{Event, Key, KeyCode, KeyModifiers};
-use uncurses::program::Program;
+use uncurses::program::{Program, StdioProgram};
 use uncurses::screen::Screen;
 use uncurses::style::Style;
-use uncurses::terminal::{Stdin, Stdout};
+use uncurses::terminal::Stdout;
 use uncurses::text::TextSurface;
 
 const GLYPH: &str = "\u{2580}";
@@ -144,7 +144,7 @@ impl Field {
 /// Uncapped starfield app. `start` enters raw mode + alternate screen
 /// and `run` renders frames as fast as possible while draining input.
 struct App {
-    program: Program<Stdin, Stdout>,
+    program: StdioProgram,
     rng: Rng,
     field: Field,
     fps: Fps,
@@ -189,10 +189,7 @@ impl App {
     fn run(&mut self) -> io::Result<()> {
         loop {
             // Drain pending input without blocking the render loop.
-            while self.program.poll_event(Some(Duration::ZERO))? {
-                let Some(ev) = self.program.try_read_event()? else {
-                    break;
-                };
+            while let Some(ev) = self.program.read_event_timeout(Duration::ZERO)? {
                 match ev {
                     Event::KeyPress(Key {
                         code: KeyCode::Char('q'),

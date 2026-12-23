@@ -13,33 +13,33 @@ the version you install.
 
 | Crate | API reference |
 | --- | --- |
-| [uncurses](https://crates.io/crates/uncurses) | [v0.0.12](https://docs.rs/uncurses/0.0.12) |
-| [uncurses-ratatui](https://crates.io/crates/uncurses-ratatui) | [v0.0.12](https://docs.rs/uncurses-ratatui/0.0.12) |
-| [uncurses-glyph](https://crates.io/crates/uncurses-glyph) | [v0.0.12](https://docs.rs/uncurses-glyph/0.0.12) |
+| [uncurses](https://crates.io/crates/uncurses) | [v0.0.13](https://docs.rs/uncurses/0.0.13) |
+| [uncurses-ratatui](https://crates.io/crates/uncurses-ratatui) | [v0.0.13](https://docs.rs/uncurses-ratatui/0.0.13) |
+| [uncurses-glyph](https://crates.io/crates/uncurses-glyph) | [v0.0.13](https://docs.rs/uncurses-glyph/0.0.13) |
 
 Add the core crate:
 
 ```toml
 [dependencies]
-uncurses = "0.0.12"
+uncurses = "0.0.13"
 ```
 
-For `uncurses-ratatui` 0.0.12, use `uncurses` 0.0.12 with
+For `uncurses-ratatui` 0.0.13, use `uncurses` 0.0.13 with
 [Ratatui](https://docs.rs/ratatui):
 
 ```toml
 [dependencies]
-uncurses = "0.0.12"
-uncurses-ratatui = "0.0.12"
+uncurses = "0.0.13"
+uncurses-ratatui = "0.0.13"
 ratatui = "0.30"
 ```
 
-For `uncurses-glyph` 0.0.12, use `uncurses` 0.0.12:
+For `uncurses-glyph` 0.0.13, use `uncurses` 0.0.13:
 
 ```toml
 [dependencies]
-uncurses = "0.0.12"
-uncurses-glyph = "0.0.12"
+uncurses = "0.0.13"
+uncurses-glyph = "0.0.13"
 ```
 
 The rest of this website follows the current repository source.
@@ -48,29 +48,19 @@ For unreleased APIs, use matching git dependencies from
 
 ## Feature flags
 
-Every app needs a width backend, since terminal layout is measured in cells and
-some characters are two cells wide. uncurses ships two, and you pick one.
+Terminal layout is measured in cells, and some characters are two cells wide.
+uncurses reads widths and grapheme clusters from ICU4X data, with no feature to
+pick.
 
 | Feature | Default | What it does |
 | --- | :---: | --- |
-| `unicode-rs` | yes | Pure-Rust width and segmentation tables. Small build, conservative on emoji and zero-width-joiner edge cases. |
-| `icu` | no | ICU4X-backed segmentation and Unicode properties. Strictly more correct on the tricky clusters, at the cost of a larger binary. Wins when both are on. |
 | `async` | no | Adds `EventStream`, a runtime-agnostic [`futures_core::Stream`](https://docs.rs/futures-core) of decoded events. Pulls in only `futures-core`, no executor. |
-
-The default is `unicode-rs`. If you turn default features off, choose
-`unicode-rs` or `icu`; building without a width backend fails. To trade size
-for correctness, switch to `icu`:
-
-```toml
-[dependencies]
-uncurses = { version = "0.0.12", default-features = false, features = ["icu"] }
-```
 
 To await events instead of blocking a thread, add `async`:
 
 ```toml
 [dependencies]
-uncurses = { version = "0.0.12", features = ["async"] }
+uncurses = { version = "0.0.13", features = ["async"] }
 ```
 
 ## Supported platforms

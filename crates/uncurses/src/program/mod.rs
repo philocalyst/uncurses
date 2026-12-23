@@ -393,6 +393,31 @@ where
         self.source.lock().unwrap().read()
     }
 
+    /// Wait up to `timeout` for the next event. `Ok(None)` means that none
+    /// arrived. See [`EventSource::read_timeout`].
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// # let mut program = uncurses::program::Program::stdio()?;
+    /// use std::time::Duration;
+    ///
+    /// // Draw a frame about 60 times a second until a key is pressed.
+    /// let frame = Duration::from_millis(16);
+    /// loop {
+    ///     program.screen_mut().render()?;
+    ///     if let Some(event) = program.read_event_timeout(frame)?
+    ///         && let uncurses::event::Event::KeyPress(_) = event
+    ///     {
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn read_event_timeout(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        self.source.lock().unwrap().read_timeout(timeout)
+    }
+
     /// Return an event to the front of the input queue, so the next
     /// [`read_event`](Self::read_event) / [`try_read_event`](Self::try_read_event)
     /// yields it before anything already queued. Restore a batch in original
@@ -963,14 +988,38 @@ fn lock_source_interrupting_readers<'a, I: Input>(
     }
 }
 
-impl Program<crate::terminal::Stdin, crate::terminal::Stdout> {
+/// A [`Program`] over process standard input and output, as built by
+/// [`Program::stdio`]. Use it to name the program in function signatures.
+///
+/// ```no_run
+/// use uncurses::program::{Program, StdioProgram};
+///
+/// fn run(program: &mut StdioProgram) -> std::io::Result<()> {
+///     program.enter_alt_screen()
+/// }
+///
+/// # fn main() -> std::io::Result<()> {
+/// let mut program = Program::stdio()?;
+/// program.init()?;
+/// let result = run(&mut program);
+/// let finish = program.finish();
+/// result.and(finish)
+/// # }
+/// ```
+pub type StdioProgram = Program<crate::terminal::Stdin, crate::terminal::Stdout>;
+
+impl StdioProgram {
     /// Build a program over the process stdio (`stdin` + `stdout`).
     pub fn stdio() -> io::Result<Self> {
         Self::new(Terminal::stdio())
     }
 }
 
-impl Program<crate::terminal::TtyInput, crate::terminal::TtyOutput> {
+/// A [`Program`] over the controlling terminal, as built by
+/// [`Program::open`]. Use it to name the program in function signatures.
+pub type TtyProgram = Program<crate::terminal::TtyInput, crate::terminal::TtyOutput>;
+
+impl TtyProgram {
     /// Build a program over the controlling terminal (`/dev/tty`, or
     /// `CONIN$`/`CONOUT$` on Windows), useful when stdio is redirected.
     pub fn open() -> io::Result<Self> {

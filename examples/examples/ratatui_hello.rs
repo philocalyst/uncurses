@@ -6,9 +6,8 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use ratatui::layout::Alignment;
 use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use uncurses::event::Event;
 
 fn main() -> io::Result<()> {
@@ -25,21 +24,19 @@ fn run(terminal: &mut uncurses_ratatui::DefaultTerminal) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         terminal.draw(|f| {
-            let block = Block::default()
+            let block = Block::bordered()
                 .title(" uncurses-ratatui ")
-                .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan));
             let para = Paragraph::new(
                 "Hello from a ratatui app rendered through uncurses.\n\nPress any key to exit.",
             )
-            .alignment(Alignment::Center)
+            .centered()
             .block(block);
             f.render_widget(para, f.area());
         })?;
 
-        let events = terminal.backend_mut();
-        if events.poll_event(Some(Duration::from_millis(100)))?
-            && let Some(ev) = events.try_read_event()?
+        let backend = terminal.backend();
+        if let Some(ev) = backend.read_event_timeout(Duration::from_millis(100))?
             && let Event::KeyPress(_) = ev
         {
             break;

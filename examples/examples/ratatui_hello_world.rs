@@ -6,7 +6,6 @@
 use std::io;
 use std::time::Duration;
 
-use ratatui::widgets::Paragraph;
 use uncurses::event::Event;
 
 fn main() -> io::Result<()> {
@@ -22,14 +21,10 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut uncurses_ratatui::DefaultTerminal) -> io::Result<()> {
     loop {
         terminal.draw(|frame| {
-            frame.render_widget(
-                Paragraph::new("Hello World! (press 'q' to quit)"),
-                frame.area(),
-            );
+            frame.render_widget("Hello World! (press 'q' to quit)", frame.area());
         })?;
-        let events = terminal.backend_mut();
-        if events.poll_event(Some(Duration::from_millis(250)))?
-            && let Some(ev) = events.try_read_event()?
+        let backend = terminal.backend();
+        if let Some(ev) = backend.read_event_timeout(Duration::from_millis(250))?
             && let Event::KeyPress(k) = ev
             && k.matches("q")
         {

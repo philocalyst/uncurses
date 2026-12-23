@@ -21,10 +21,9 @@ inline views, terminal features, queries, and pause or suspend.
 
 This sample targets the current checkout. `UncursesBackend::stdio()` creates the
 backend. `init()` enters raw mode, and `enter_alt_screen()` switches to the alt
-screen. `draw()` renders widgets, and `backend_mut().read_event()` reads input.
+screen. `draw()` renders widgets, and `backend().read_event()` reads input.
 
 ```rust,ignore
-use ratatui::widgets::Paragraph;
 use uncurses::event::Event;
 use uncurses_ratatui::UncursesBackend;
 
@@ -37,12 +36,12 @@ fn main() -> std::io::Result<()> {
         loop {
             terminal.draw(|frame| {
                 frame.render_widget(
-                    Paragraph::new("from ratatui, via uncurses, press q to quit"),
+                    "from ratatui, via uncurses, press q to quit",
                     frame.area(),
                 );
             })?;
 
-            let ev = terminal.backend_mut().read_event()?;
+            let ev = terminal.backend().read_event()?;
             if matches!(ev, Event::KeyPress(key) if key.matches("q")) {
                 break;
             }
@@ -80,22 +79,21 @@ That's the shape of it; the full API and guides live at
 
 ## Install
 
-Install v0.0.12 from
+Install v0.0.13 from
 [crates.io](https://crates.io/crates/uncurses-ratatui):
 
 ```toml
 [dependencies]
-uncurses = "0.0.12"
-uncurses-ratatui = "0.0.12"
+uncurses = "0.0.13"
+uncurses-ratatui = "0.0.13"
 ratatui = "0.30"
 ```
 
-Use the [v0.0.12 API reference](https://docs.rs/uncurses-ratatui/0.0.12).
+Use the [v0.0.13 API reference](https://docs.rs/uncurses-ratatui/0.0.13).
 Checkout examples follow their source revision. Use matching git dependencies
 for unreleased APIs.
 
-Features mirror the core crate: `unicode-rs` *(default)*, `icu`, and runtime-agnostic
-`async` for `event_stream()` with no tokio dependency.
+Features: runtime-agnostic `async` for `event_stream()` with no tokio dependency.
 
 ## Credits
 

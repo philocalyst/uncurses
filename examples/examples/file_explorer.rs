@@ -36,10 +36,10 @@ use std::path::PathBuf;
 use uncurses::buffer::{Bounded, SurfaceMut};
 use uncurses::color::Color;
 use uncurses::event::{Event, Key, MouseButton};
-use uncurses::program::{MouseTracking, Program, ProgramOptions};
+use uncurses::program::{MouseTracking, Program, ProgramOptions, StdioProgram};
 use uncurses::screen::Screen;
 use uncurses::style::Style;
-use uncurses::terminal::{Stdin, Stdout, Terminal};
+use uncurses::terminal::{Stdout, Terminal};
 use uncurses::text::TextSurface;
 
 const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -404,15 +404,15 @@ fn pad_to(s: &str, width: u16) -> String {
 
 fn unicode_char_width(ch: char) -> usize {
     // Cheap stand-in: assume ASCII and emoji-style glyphs render as 1 cell
-    // per char for layout purposes; the underlying buffer uses proper
-    // unicode-width when it stores grapheme clusters.
+    // per char for layout purposes; the underlying buffer measures grapheme
+    // clusters properly when it stores them.
     if (ch as u32) < 0x20 { 0 } else { 1 }
 }
 
 // -- Main loop ---------------------------------------------------------------
 
 struct App {
-    program: Program<Stdin, Stdout>,
+    program: StdioProgram,
     state: ExplorerState,
     quit_keys: [Key; 3],
     up_keys: [Key; 2],

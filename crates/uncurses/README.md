@@ -109,24 +109,23 @@ That's the shape of it; the full API and guides live at
 
 ## Install
 
-Install v0.0.12 from [crates.io](https://crates.io/crates/uncurses):
+Install v0.0.13 from [crates.io](https://crates.io/crates/uncurses):
 
 ```toml
 [dependencies]
-uncurses = "0.0.12"
+uncurses = "0.0.13"
 ```
 
-Use the [v0.0.12 API reference](https://docs.rs/uncurses/0.0.12).
+Use the [v0.0.13 API reference](https://docs.rs/uncurses/0.0.13).
 Checkout examples follow their source revision. Use a matching git dependency
 for unreleased APIs.
 
 Runs on Linux, macOS, Windows, and the BSDs. Uses the 2024 edition and tracks
 the latest stable Rust (currently 1.88 or newer).
 
-Features: `unicode-rs` *(default)* for width and segmentation, `icu` for
-ICU4X-backed correctness, and `async` for runtime-agnostic `event_stream()`,
-an owned `futures_core::Stream` over the program's input decoder with no
-executor dependency.
+Width and grapheme segmentation use ICU4X data. Feature: `async` for
+runtime-agnostic `event_stream()`, an owned `futures_core::Stream` over the
+program's input decoder with no executor dependency.
 
 ## Credits
 

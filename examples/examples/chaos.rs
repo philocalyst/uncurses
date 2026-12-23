@@ -2,15 +2,14 @@
 //! glyphs/colors/attrs and renders them as fast as possible. Reports
 //! FPS on exit. `Esc` or `Ctrl-C` quits.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uncurses::buffer::Bounded;
 use uncurses::cell::Cell;
 use uncurses::color::Color;
 use uncurses::event::{Event, Key, KeyCode, KeyModifiers};
-use uncurses::program::Program;
+use uncurses::program::{Program, StdioProgram};
 use uncurses::style::Style;
-use uncurses::terminal::{Stdin, Stdout};
 
 const NUM_PATTERNS: usize = 100;
 const GLYPHS: &[&str] = &["@", "#", "&", "*", "=", "%", "Z", "A"];
@@ -73,7 +72,7 @@ fn build_patterns(width: u16, height: u16, rng: &mut Rng) -> Vec<Vec<Cell>> {
 }
 
 struct App {
-    program: Program<Stdin, Stdout>,
+    program: StdioProgram,
     rng: Rng,
     w: u16,
     h: u16,
@@ -120,13 +119,7 @@ impl App {
     fn run(&mut self) -> std::io::Result<()> {
         loop {
             let mut quit = false;
-            while let Some(ev) = {
-                if self.program.poll_event(Some(std::time::Duration::ZERO))? {
-                    self.program.try_read_event()?
-                } else {
-                    None
-                }
-            } {
+            while let Some(ev) = self.program.read_event_timeout(Duration::ZERO)? {
                 match ev {
                     Event::KeyPress(Key {
                         code: KeyCode::Escape,

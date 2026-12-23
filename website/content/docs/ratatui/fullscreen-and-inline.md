@@ -20,7 +20,6 @@ Call `enter_alt_screen()` before you build the Ratatui terminal:
 ```rust
 use std::io;
 
-use ratatui::widgets::{Block, Paragraph};
 use uncurses::event::Event;
 use uncurses_ratatui::UncursesBackend;
 
@@ -32,10 +31,9 @@ fn main() -> io::Result<()> {
 
     let result = (|| loop {
         terminal.draw(|frame| {
-            let block = Block::bordered().title("Fullscreen");
-            frame.render_widget(Paragraph::new("Press any key").block(block), frame.area());
+            frame.render_widget("Fullscreen. Press any key to quit.", frame.area());
         })?;
-        if let Event::KeyPress(_) = terminal.backend_mut().read_event()? {
+        if let Event::KeyPress(_) = terminal.backend().read_event()? {
             return Ok(());
         }
     })();
@@ -87,7 +85,7 @@ fn main() -> io::Result<()> {
                 frame.render_widget(Gauge::default().percent(step * 10), frame.area());
             })?;
             // Wait, but also wake up when the user presses a key.
-            if terminal.backend_mut().poll_event(Some(Duration::from_millis(200)))? {
+            if terminal.backend().poll_event(Some(Duration::from_millis(200)))? {
                 break;
             }
         }
@@ -163,7 +161,7 @@ screen:
 ```rust
 use std::io;
 
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Block;
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use uncurses::event::Event;
 use uncurses::terminal::{Stdin, Stdout};
@@ -207,7 +205,7 @@ fn run(backend: &mut Backend) -> io::Result<()> {
 fn show_view(terminal: &mut Terminal<&mut Backend>, name: &str) -> io::Result<bool> {
     loop {
         terminal.draw(|frame| draw(frame, name))?;
-        if let Event::KeyPress(key) = terminal.backend_mut().read_event()? {
+        if let Event::KeyPress(key) = terminal.backend().read_event()? {
             if key.matches("q") {
                 return Ok(false);
             }
@@ -221,8 +219,10 @@ fn show_view(terminal: &mut Terminal<&mut Backend>, name: &str) -> io::Result<bo
 fn draw(frame: &mut Frame, name: &str) {
     let area = frame.area();
     let title = format!("{name} ({}x{})", area.width, area.height);
-    let text = Paragraph::new("Press 'a' to switch views, 'q' to quit");
-    frame.render_widget(text.block(Block::bordered().title(title)), area);
+    let panel = Block::bordered().title(title);
+    let content = panel.inner(area);
+    frame.render_widget(panel, area);
+    frame.render_widget("Press 'a' to switch views, 'q' to quit", content);
 }
 ```
 

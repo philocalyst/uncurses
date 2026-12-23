@@ -35,7 +35,7 @@
 //!         terminal.draw(|frame| {
 //!             frame.render_widget("Hello from Ratatui", frame.area());
 //!         })?;
-//!         if let Event::KeyPress(_) = terminal.backend_mut().read_event()? {
+//!         if let Event::KeyPress(_) = terminal.backend().read_event()? {
 //!             return Ok(());
 //!         }
 //!     })();
@@ -232,21 +232,43 @@ impl<I: Input + Copy, O: Output> UncursesBackend<I, O> {
     /// Pop a queued event without input I/O.
     ///
     /// Panics if the source lock is poisoned.
-    pub fn try_read_event(&mut self) -> io::Result<Option<Event>> {
+    pub fn try_read_event(&self) -> io::Result<Option<Event>> {
         Ok(self.source.lock().unwrap().try_read())
     }
 
     /// Read the next event, with a blocking wait if needed.
     ///
     /// Returns input errors. Panics if the source lock is poisoned.
-    pub fn read_event(&mut self) -> io::Result<Event> {
+    pub fn read_event(&self) -> io::Result<Event> {
         self.source.lock().unwrap().read()
+    }
+
+    /// Wait up to `timeout` for the next event. `Ok(None)` means that none
+    /// arrived.
+    ///
+    /// Returns input errors. Panics if the source lock is poisoned.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::time::Duration;
+    ///
+    /// let mut backend = uncurses_ratatui::UncursesBackend::stdio()?;
+    /// if let Some(event) = backend.read_event_timeout(Duration::from_millis(100))? {
+    ///     println!("{event:?}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn read_event_timeout(&self, timeout: Duration) -> io::Result<Option<Event>> {
+        self.source.lock().unwrap().read_timeout(timeout)
     }
 
     /// Put an event at the front of the input queue.
     ///
     /// Panics if the source lock is poisoned.
-    pub fn unread_event(&mut self, event: Event) {
+    pub fn unread_event(&self, event: Event) {
         self.source.lock().unwrap().unread(event);
     }
 

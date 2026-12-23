@@ -94,7 +94,7 @@ fn run(terminal: &mut uncurses_ratatui::DefaultTerminal) -> io::Result<()> {
 
     loop {
         terminal.draw(|frame| render(frame, &app))?;
-        let events = terminal.backend_mut();
+        let events = terminal.backend();
         if !events.poll_event(None)? {
             continue;
         }
@@ -165,7 +165,7 @@ fn render(frame: &mut Frame, app: &App) {
         ),
     };
     let text = Text::from(Line::from(msg)).patch_style(style);
-    frame.render_widget(Paragraph::new(text), help_area);
+    frame.render_widget(text, help_area);
 
     let input = Paragraph::new(app.input.as_str())
         .style(match app.input_mode {

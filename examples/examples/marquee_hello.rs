@@ -12,10 +12,10 @@ use std::time::Duration;
 use uncurses::buffer::{Bounded, SurfaceMut};
 use uncurses::color::Color;
 use uncurses::event::Event;
-use uncurses::program::Program;
+use uncurses::program::{Program, StdioProgram};
 use uncurses::screen::Screen;
 use uncurses::style::Style;
-use uncurses::terminal::{Stdin, Stdout};
+use uncurses::terminal::Stdout;
 use uncurses::text::TextSurface;
 
 /// The marquee text that scrolls through the window. The trailing gap keeps
@@ -37,7 +37,7 @@ fn main() -> std::io::Result<()> {
     result
 }
 
-fn run(program: &mut Program<Stdin, Stdout>) -> std::io::Result<()> {
+fn run(program: &mut StdioProgram) -> std::io::Result<()> {
     let glyphs: Vec<char> = TEXT.chars().collect();
     let mut offset: usize = 0;
     program.set_title("Marquee Hello")?;
@@ -53,13 +53,10 @@ fn run(program: &mut Program<Stdin, Stdout>) -> std::io::Result<()> {
         program.screen_mut().render()?;
 
         // Block up to one frame for input; any key press exits.
-        if program.poll_event(Some(FRAME_TIME))? {
-            let ev = program.read_event()?;
-            match ev {
-                Event::KeyPress(_) => break,
-                Event::Resize(_) => program.autoresize()?,
-                _ => {}
-            }
+        match program.read_event_timeout(FRAME_TIME)? {
+            Some(Event::KeyPress(_)) => break,
+            Some(Event::Resize(_)) => program.autoresize()?,
+            _ => {}
         }
 
         offset = (offset + 1) % glyphs.len();
