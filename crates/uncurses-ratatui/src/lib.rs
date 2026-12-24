@@ -219,7 +219,7 @@ impl<I: Input + Copy, O: Output> UncursesBackend<I, O> {
     /// cursor position and visibility separately after the cell update.
     pub fn set_synchronized_output(&mut self, enabled: bool) {
         self.sync_output = enabled;
-        self.renderer.set_external_sync(enabled);
+        self.renderer.set_synchronized_output(enabled);
     }
 
     /// Whether synchronized output is enabled for cell updates.
@@ -345,9 +345,7 @@ impl<I: Input + Copy, O: Output> UncursesBackend<I, O> {
         self.write_frame_buffer()?;
         // The alternate screen starts blank and is the application's.
         self.renderer.set_placement(Placement::Fullscreen);
-        self.renderer.assume_blank();
-        self.renderer.assume_default_pen();
-        self.canvas.claim_unpainted();
+        self.blank_screen();
         Ok(())
     }
 
@@ -374,9 +372,12 @@ impl<I: Input + Copy, O: Output> UncursesBackend<I, O> {
         self.write_frame_buffer()?;
         // Forget the mode only after the write, so restore() can retry it.
         self.state.alt_screen = false;
-        // The main screen holds what was there before; share it.
+        // The main screen holds what was there before; share it, with
+        // nothing of the canvas's on it. Both switches went out with the
+        // default pen, which the return brings back.
         self.renderer.set_placement(Placement::Shared);
-        self.forget_screen();
+        self.renderer.assume_default_pen();
+        self.canvas.unpaint();
         Ok(())
     }
 
@@ -452,6 +453,11 @@ impl<I: Input + Copy, O: Output> UncursesBackend<I, O> {
             self.state = modes::State::default();
             self.cursor_visible = true;
             self.paused = false;
+            // The shell has the main screen again, after a reset; a later
+            // session shares it from scratch.
+            self.renderer.set_placement(Placement::Shared);
+            self.renderer.assume_default_pen();
+            self.canvas.unpaint();
         }
         output.and(terminal)
     }
@@ -497,10 +503,13 @@ impl<I: Input + Copy, O: Output> Drop for UncursesBackend<I, O> {
 
 impl<I: Input + Copy, O: Output> Write for UncursesBackend<I, O> {
     /// Close the active pen before an application writes its own bytes.
+    /// They may change any cell, so the next draw puts back every cell the
+    /// canvas holds.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.frame.clear();
         self.push_canvas_pen_reset();
         self.writer.write_all(&self.frame)?;
+        self.forget_screen();
         self.renderer.forget_pen();
         self.writer.write(buf)
     }
@@ -516,16 +525,25 @@ impl<I: Input + Copy, O: Output> UncursesBackend<I, O> {
         self.writer.flush()
     }
 
-    /// Note that output outside the canvas moved what the screen shows:
-    /// forget both what was painted and what is shown, and draw what Ratatui
-    /// sends next, over a screen this backend shares or one it owns blank.
+    /// Note that output outside the canvas may have changed what the screen
+    /// shows. Ratatui still holds what it drew and sends only what changes
+    /// from that, so the canvas keeps it, and the next draw puts back every
+    /// cell it paints. Nothing is cleared: a cell the canvas leaves alone
+    /// stays as the output left it.
     fn forget_screen(&mut self) {
-        match self.renderer.placement() {
-            Placement::Shared => self.canvas.unpaint(),
-            _ => self.canvas.clear(),
+        let width = self.canvas.width();
+        for y in 0..self.canvas.height() {
+            self.renderer.forget_cells(0, y, width);
         }
-        self.renderer.invalidate();
+    }
+
+    /// Note that the screen was just erased to default blanks: Ratatui drew
+    /// nothing on it yet, and neither has the canvas.
+    fn blank_screen(&mut self) {
+        self.renderer.assume_blank();
         self.renderer.assume_default_pen();
+        self.canvas.claim_unpainted();
+        self.canvas.clear();
     }
 
     /// Build sequences in the frame buffer, then write and flush them once.
@@ -558,8 +576,9 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
             return Ok(());
         }
 
-        let sync_output = self.sync_output;
-        let bracket_cursor = self.cursor_visible && !sync_output;
+        // The renderer brackets the frame: synchronized, or with a visible
+        // cursor hidden meanwhile, and a frame too short to need it without.
+        self.renderer.set_cursor_visible(self.cursor_visible);
         let Self {
             writer,
             frame,
@@ -570,12 +589,6 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
             ..
         } = self;
         frame.clear();
-        if sync_output {
-            Mode::SYNCHRONIZED_OUTPUT.push_set(frame);
-        } else if bracket_cursor {
-            Mode::CURSOR_VISIBLE.push_reset(frame);
-        }
-
         let start = frame.len();
         {
             // Outside raw mode the terminal driver turns a line feed into CR LF.
@@ -591,12 +604,11 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
             if canvas.interned() > 4 * cells + 1024 {
                 renderer.compact(canvas);
             }
-            if sync_output {
-                Mode::SYNCHRONIZED_OUTPUT.push_reset(frame);
-            } else if bracket_cursor {
-                Mode::CURSOR_VISIBLE.push_set(frame);
-            }
-            writer.write_all(frame)
+            // The renderer counts the frame as shown; what failed to go out
+            // goes out with the next one.
+            writer
+                .write_all(frame)
+                .inspect_err(|_| renderer.invalidate())
         }
     }
 
@@ -702,9 +714,7 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
             if let Ok(size) = self.terminal.get_window_size() {
                 self.canvas.resize(size.col, size.row);
             }
-            self.renderer.assume_blank();
-            self.renderer.assume_default_pen();
-            self.canvas.claim_unpainted();
+            self.blank_screen();
         } else {
             self.forget_screen();
         }
@@ -729,15 +739,15 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.write_frame(|frame| frame.extend(std::iter::repeat_n(b'\n', usize::from(n))))?;
         self.forget_screen();
-        self.write_frame(|frame| frame.resize(usize::from(n), b'\n'))
+        Ok(())
     }
 
     fn scroll_region_up(&mut self, region: std::ops::Range<u16>, amount: u16) -> io::Result<()> {
         if region.is_empty() || amount == 0 {
             return Ok(());
         }
-        self.forget_screen();
         self.write_frame(|frame| {
             cursor::push_save_cursor(frame);
             if region.end - region.start == 1 {
@@ -760,14 +770,15 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
                 screen::push_reset_scroll_region(frame);
             }
             cursor::push_restore_cursor(frame);
-        })
+        })?;
+        self.forget_screen();
+        Ok(())
     }
 
     fn scroll_region_down(&mut self, region: std::ops::Range<u16>, amount: u16) -> io::Result<()> {
         if region.is_empty() || amount == 0 {
             return Ok(());
         }
-        self.forget_screen();
         self.write_frame(|frame| {
             cursor::push_save_cursor(frame);
             if region.end - region.start == 1 {
@@ -779,7 +790,9 @@ impl<I: Input + Copy, O: Output> Backend for UncursesBackend<I, O> {
                 screen::push_reset_scroll_region(frame);
             }
             cursor::push_restore_cursor(frame);
-        })
+        })?;
+        self.forget_screen();
+        Ok(())
     }
 }
 
@@ -894,7 +907,12 @@ fn paint_cells<'a, I: Input + Copy, O: Output>(
             // A symbol holding a control draws as a blank, never as the
             // control.
             None if symbol.chars().any(char::is_control) => Glyph::SPACE,
-            None => continue,
+            // A symbol given more columns than it draws, by a forced width,
+            // keeps them as blanks after it.
+            None => {
+                canvas.put_forced(x, y, symbol, width, pen);
+                continue;
+            }
         };
         // Ratatui models the columns a wide glyph leaves behind when it is
         // overwritten as default blanks and does not send them again, where
@@ -1016,7 +1034,26 @@ mod pty_tests {
     use uncurses::libc;
     use uncurses::terminal::{EnvList, Terminal};
 
+    use uncurses::ansi::cursor::{Cuf, Cup, push_restore_cursor, push_save_cursor};
+    use uncurses::ansi::mode::{Mode, ResetMode, SetMode};
+    use uncurses::ansi::screen::{El, ScrollRegion, Sd, Su};
+    use uncurses::style::Style;
+
     use super::UncursesBackend;
+
+    /// `inner` with the cursor saved before it and restored after.
+    fn kept(inner: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_save_cursor(&mut out);
+        out.extend(inner);
+        push_restore_cursor(&mut out);
+        out
+    }
+
+    /// The bytes of typed values in a row.
+    macro_rules! seq {
+        ($($value:expr),+ $(,)?) => { uncurses::ansi::emit::to_vec(&($($value,)+)) };
+    }
 
     struct Recorded {
         tty: &'static File,
@@ -1149,7 +1186,7 @@ mod pty_tests {
             return;
         };
         let mut vt = vt100::Parser::new(10, 20, 0);
-        vt.process(b"\x1b[5;5Hgap");
+        vt.process(&seq![Cup::new(4, 4), "gap"]);
         vt.process(&bytes);
         for (x, y) in [(2, 4), (3, 4), (7, 4), (7, 5)] {
             let cell = vt.screen().cell(y, x).unwrap();
@@ -1157,7 +1194,13 @@ mod pty_tests {
             assert_eq!(cell.fgcolor(), vt100::Color::Idx(1));
         }
         assert_eq!(vt.screen().rows(4, 3).nth(4).unwrap(), "gap");
-        assert_eq!(bytes.windows(5).filter(|w| *w == b"\x1b[31m").count(), 1);
+        assert_eq!(
+            bytes
+                .windows(5)
+                .filter(|w| *w == seq![Style::new().fg(uncurses::color::Color::Red)])
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1165,15 +1208,15 @@ mod pty_tests {
         let area = Rect::new(0, 7, 3, 1);
         let previous = Buffer::empty(area);
         for (text, expected) in [
-            ("👨‍👩‍👧‍👦!", "\x1b[8H👨‍👩‍👧‍👦\x1b[8;3H!"),
-            ("❤️!", "\x1b[8H❤️\x1b[8;3H!"),
+            ("👨‍👩‍👧‍👦!", seq![Cup::new(7, 0), "👨‍👩‍👧‍👦", Cup::new(7, 2), "!"]),
+            ("❤️!", seq![Cup::new(7, 0), "❤️", Cup::new(7, 2), "!"]),
         ] {
             let mut current = Buffer::empty(area);
             current.set_string(0, 7, text, Color::Reset);
             let Some(bytes) = drawn(&previous.diff(&current)) else {
                 return;
             };
-            assert_eq!(bytes, expected.as_bytes());
+            assert_eq!(bytes, expected);
         }
     }
 
@@ -1189,7 +1232,17 @@ mod pty_tests {
         let Some(bytes) = drawn(&previous.diff(&current)) else {
             return;
         };
-        assert_eq!(bytes, "\x1b[8H界語!\x1b[2C界\x1b[C語\r\n語".as_bytes());
+        assert_eq!(
+            bytes,
+            seq![
+                Cup::new(7, 0),
+                "界語!",
+                Cuf::new(2),
+                "界",
+                Cuf::new(1),
+                "語\r\n語"
+            ]
+        );
     }
 
     #[test]
@@ -1203,7 +1256,13 @@ mod pty_tests {
         let Some(bytes) = drawn(&[(0, 7, &first), (3, 7, &second)]) else {
             return;
         };
-        assert_eq!(bytes, b"\x1b[8Habc!");
+        assert_eq!(bytes, seq![Cup::new(7, 0), "abc!"]);
+        // A letter forced to two columns keeps the second as a blank.
+        let mut wide = Cell::default();
+        wide.set_symbol("X")
+            .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(2).unwrap()));
+        let bytes = drawn(&[(0, 7, &wide), (2, 7, &second)]).unwrap();
+        assert_eq!(bytes, seq![Cup::new(7, 0), "X !"]);
     }
 
     #[test]
@@ -1318,7 +1377,8 @@ mod pty_tests {
         backend.draw([(4, 8, &cell)].into_iter()).unwrap();
         assert!(out.take().is_empty());
         Backend::flush(&mut backend).unwrap();
-        assert_eq!(out.take(), b"\x1b[?25l\x1b[9;5Hx\x1b[?25h");
+        // Short, it goes out without hiding the cursor around it.
+        assert_eq!(out.take(), seq![Cup::new(8, 4), "x"]);
         Backend::flush(&mut backend).unwrap();
         assert!(out.take().is_empty());
     }
@@ -1327,11 +1387,31 @@ mod pty_tests {
     fn draw_uses_sync_or_cursor_fallback() {
         let mut cell = Cell::default();
         cell.set_symbol("x");
-        for (sync, visible, expected) in [
-            (true, true, b"\x1b[?2026h\x1b[Hx\x1b[?2026l".as_slice()),
-            (true, false, b"\x1b[?2026h\x1b[Hx\x1b[?2026l"),
-            (false, false, b"\x1b[Hx"),
-            (false, true, b"\x1b[?25l\x1b[Hx\x1b[?25h"),
+        // A long draw goes out synchronized, or with a visible cursor hidden
+        // meanwhile; a short one, read in one piece, needs neither.
+        let long: Vec<_> = (0..80)
+            .flat_map(|x| [(x, 0, &cell), (x, 2, &cell)])
+            .collect();
+        for (sync, visible, open, close) in [
+            (
+                true,
+                true,
+                seq![SetMode(Mode::SYNCHRONIZED_OUTPUT)],
+                seq![ResetMode(Mode::SYNCHRONIZED_OUTPUT)],
+            ),
+            (
+                true,
+                false,
+                seq![SetMode(Mode::SYNCHRONIZED_OUTPUT)],
+                seq![ResetMode(Mode::SYNCHRONIZED_OUTPUT)],
+            ),
+            (false, false, vec![], vec![]),
+            (
+                false,
+                true,
+                seq![ResetMode(Mode::CURSOR_VISIBLE)],
+                seq![SetMode(Mode::CURSOR_VISIBLE)],
+            ),
         ] {
             let (mut backend, out) = backend().expect("PTY backend");
             if visible {
@@ -1344,7 +1424,19 @@ mod pty_tests {
             backend.draw([(0, 0, &cell)].into_iter()).unwrap();
             assert!(out.take().is_empty());
             Backend::flush(&mut backend).unwrap();
-            assert_eq!(out.take(), expected, "sync={sync}, visible={visible}");
+            assert_eq!(
+                out.take(),
+                seq![Cup::new(0, 0), "x"],
+                "sync={sync}, visible={visible}"
+            );
+            backend.draw(long.iter().copied()).unwrap();
+            Backend::flush(&mut backend).unwrap();
+            let bytes = out.take();
+            assert!(
+                bytes.starts_with(&open) && bytes.ends_with(&close) && bytes.len() > 128,
+                "sync={sync}, visible={visible}: {}",
+                bytes.escape_ascii()
+            );
         }
     }
 
@@ -1384,6 +1476,47 @@ mod pty_tests {
         );
     }
 
+    /// What Ratatui drew before a clear stays cleared, and what a partial
+    /// clear or a scroll took from rows Ratatui still holds comes back; the
+    /// pen goes back to the default before either.
+    #[test]
+    fn clears_and_scrolls_leave_the_screen_as_ratatui_holds_it() {
+        let Some((mut backend, out)) = backend() else {
+            return;
+        };
+        backend.enter_alt_screen().unwrap();
+        out.take();
+        let mut vt = vt100::Parser::new(24, 80, 0);
+        let cell = |symbol: &str| {
+            let mut cell = Cell::default();
+            cell.set_symbol(symbol).set_bg(Color::Blue);
+            cell
+        };
+        let (a, b, x, y) = (cell("a"), cell("b"), cell("x"), cell("y"));
+        backend.draw([(0, 0, &x)].into_iter()).unwrap();
+        backend.clear().unwrap();
+        backend
+            .draw([(1, 0, &y), (0, 2, &a), (0, 3, &b)].into_iter())
+            .unwrap();
+        Backend::flush(&mut backend).unwrap();
+        vt.process(&out.take());
+        assert_eq!(vt.screen().contents_between(0, 0, 0, 2), " y");
+        // The scroll goes out with the default pen, not the blue one.
+        backend.scroll_region_up(2..4, 1).unwrap();
+        let scrolled = out.take();
+        assert!(!scrolled.windows(3).any(|w| w == b"44m"), "{scrolled:?}");
+        vt.process(&scrolled);
+        backend.clear_region(ClearType::CurrentLine).unwrap();
+        vt.process(&out.take());
+        backend.draw([(5, 3, &x)].into_iter()).unwrap();
+        Backend::flush(&mut backend).unwrap();
+        vt.process(&out.take());
+        let screen = vt.screen();
+        assert_eq!(screen.contents_between(0, 0, 0, 2), " y");
+        assert_eq!(screen.contents_between(2, 0, 2, 1), "a");
+        assert_eq!(screen.contents_between(3, 0, 3, 6), "b    x");
+    }
+
     #[test]
     fn single_row_scroll_preserves_adjacent_rows() {
         let Some((mut backend, out)) = backend() else {
@@ -1392,13 +1525,27 @@ mod pty_tests {
         backend.scroll_region_up(0..1, 2).unwrap();
         assert_eq!(
             out.take(),
-            b"\x1b7\x1b[1;2r\x1b[S\x1b[T\x1b[S\x1b[T\x1b[r\x1b8"
+            kept(seq![
+                ScrollRegion {
+                    top: 0,
+                    bottom: Some(1)
+                },
+                Su::new(1),
+                Sd::new(1),
+                Su::new(1),
+                Sd::new(1),
+                ScrollRegion::SCREEN,
+            ])
         );
         backend.scroll_region_up(3..4, 1).unwrap();
         backend.scroll_region_down(0..1, 1).unwrap();
         assert_eq!(
             out.take(),
-            b"\x1b7\x1b[4H\x1b[2K\x1b8\x1b7\x1b[H\x1b[2K\x1b8"
+            [
+                kept(seq![Cup::new(3, 0), El::All]),
+                kept(seq![Cup::new(0, 0), El::All]),
+            ]
+            .concat()
         );
     }
 
@@ -1769,7 +1916,7 @@ mod pty_tests {
             .unwrap();
         let bytes = out.take();
         assert!(
-            !bytes.windows(2).any(|w| w == b"\x1b]"),
+            !bytes.windows(3).any(|w| w == b"]52"),
             "{:?}",
             String::from_utf8_lossy(&bytes)
         );
@@ -1868,7 +2015,10 @@ mod pty_tests {
         assert_matches_buffer(&drawn, &vt);
         let text = String::from_utf8_lossy(&bytes);
         // A line feed on the last row moves the list up.
-        assert!(text.starts_with("\x1b[?2026h\r\n"), "{text:?}");
+        assert!(
+            bytes.starts_with(&seq![SetMode(Mode::SYNCHRONIZED_OUTPUT), "\r\n"]),
+            "{text:?}"
+        );
         assert!(bytes.len() < 80, "{} bytes: {text:?}", bytes.len());
     }
 }

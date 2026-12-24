@@ -22,12 +22,12 @@
 //! stores without checking capacity, so a tuple of sequences costs one
 //! capacity check for the whole batch rather than one per byte.
 //!
-//! Numbers are formatted without a loop. [`Writer::csi`] turns a parameter
-//! into its decimal digits, puts the introducer before them and the final
-//! byte after, and writes the whole sequence as one 64-bit word; the bytes
-//! of the word past the sequence land in reserved slack and are overwritten
-//! by whatever comes next. A `CUU` is one store, and a `CUP` two: the
-//! introducer with the row and its `;`, then the column with its `H`.
+//! Numbers are formatted without a loop. A parameter's decimal digits, what
+//! stands before them and the separator or final byte after make one 64-bit
+//! word; the bytes of the word past the sequence land in reserved slack and
+//! are overwritten by whatever comes next. A `CUU` is one store, and a `CUP`
+//! two: the introducer with the row and its `;`, then the column with its
+//! `H`.
 //!
 //! ## The contract
 //!
@@ -66,6 +66,15 @@ pub unsafe trait Emit {
 
     /// Write the value's bytes.
     fn emit(&self, w: &mut Writer<'_>);
+}
+
+/// An [`Emit`] value that knows exactly how many bytes it writes.
+///
+/// A planner prices a sequence by its length and then writes the same
+/// value, so what it priced is what goes out.
+pub trait Encoded: Emit {
+    /// The number of bytes [`emit`](Emit::emit) writes.
+    fn encoded_len(&self) -> usize;
 }
 
 /// Somewhere to write [`Emit`] values.
@@ -137,6 +146,34 @@ pub fn to_vec<E: Emit + ?Sized>(value: &E) -> Vec<u8> {
     out
 }
 
+/// The bytes of typed values in a row, for a test to feed or to look for.
+#[cfg(test)]
+macro_rules! seq {
+    ($($value:expr),+ $(,)?) => { $crate::ansi::emit::to_vec(&($($value,)+)) };
+}
+#[cfg(test)]
+pub(crate) use seq;
+
+/// Assert that `$out` holds the bytes of the typed values in a row. A
+/// failure prints both sides escaped.
+#[cfg(test)]
+macro_rules! assert_sent {
+    ($out:expr, $($value:expr),+ $(,)?) => {
+        assert_eq!(
+            $out.escape_ascii().to_string(),
+            $crate::ansi::emit::seq![$($value),+].escape_ascii().to_string(),
+        )
+    };
+}
+#[cfg(test)]
+pub(crate) use assert_sent;
+
+/// Whether `wanted` is somewhere in `out`.
+#[cfg(test)]
+pub(crate) fn holds(out: &[u8], wanted: &[u8]) -> bool {
+    out.windows(wanted.len()).any(|w| w == wanted)
+}
+
 /// Format `value` as text.
 ///
 /// Every sequence in this crate is ASCII, and text values are `str`, so the
@@ -146,7 +183,7 @@ pub fn to_vec<E: Emit + ?Sized>(value: &E) -> Vec<u8> {
 /// use uncurses::ansi::cursor::Cup;
 /// use uncurses::ansi::emit::display;
 ///
-/// assert_eq!(format!("{}", display(&Cup::new(0, 4))), "\x1b[1;5H");
+/// assert_eq!(format!("{}", display(&Cup::new(0, 4))), "\x1b[;5H");
 /// ```
 pub fn display<E: Emit + ?Sized>(value: &E) -> Display<'_, E> {
     Display(value)
@@ -269,6 +306,16 @@ impl Writer<'_> {
         }
     }
 
+    /// Write the first `len` bytes of `a`, at most all of them.
+    ///
+    /// The store covers all of `a`, so the value's bound counts it whole.
+    #[inline(always)]
+    pub fn first_of<const N: usize>(&mut self, a: &[u8; N], len: usize) {
+        self.array(*a);
+        // SAFETY: back over bytes `array` just wrote.
+        self.pos = unsafe { self.pos.sub(N - len.min(N)) };
+    }
+
     /// Write the low `len` bytes of `word` in little-endian order.
     ///
     /// The store covers eight bytes; the ones past `len` fall in space that
@@ -335,194 +382,10 @@ impl Writer<'_> {
     }
 }
 
-impl Writer<'_> {
-    /// Write `CSI [n] final`, omitting `n` when it equals the default of `1`.
-    ///
-    /// This is the shape of every sequence whose one parameter defaults to
-    /// one: a count such as `CUU`'s, or a one-based coordinate such as
-    /// `CHA`'s. The introducer, the digits, and the final byte fit in eight
-    /// bytes and go out in one store. `n` must be below 100 000.
-    #[inline(always)]
-    pub fn csi(&mut self, n: u32, final_byte: u8) {
-        let (word, len) = digits(n);
-        let len = if n == 1 { 0 } else { len };
-        let body = (word & low_bytes(len)) | ((final_byte as u64) << (8 * len));
-        self.word(CSI | (body << 16), len + 3);
-    }
-
-    /// Write `CSI [p] final` for a selective parameter, omitting `p` when it
-    /// equals the default of `0`. `p` must be below 100 000.
-    #[inline(always)]
-    pub fn csi_selective(&mut self, p: u32, final_byte: u8) {
-        let (word, len) = digits(p);
-        let len = if p == 0 { 0 } else { len };
-        let body = (word & low_bytes(len)) | ((final_byte as u64) << (8 * len));
-        self.word(CSI | (body << 16), len + 3);
-    }
-
-    /// Write `CSI a ; b final`, or `CSI [a] final` when `b` equals the
-    /// default of `1`. Both must be below 100 000.
-    #[inline(always)]
-    pub fn csi2(&mut self, a: u32, b: u32, final_byte: u8) {
-        if b == 1 {
-            self.csi(a, final_byte);
-        } else {
-            self.csi_pair(a, b, final_byte);
-        }
-    }
-
-    /// Write `CSI a ; b final` with both parameters. Both must be below
-    /// 100 000.
-    #[inline(always)]
-    pub fn csi_pair(&mut self, a: u32, b: u32, final_byte: u8) {
-        let (word, len) = digits(a);
-        self.word(
-            CSI | (word << 16) | ((b';' as u64) << (16 + 8 * len)),
-            len + 3,
-        );
-        self.decimal_then(b, final_byte);
-    }
-}
-
-/// `CSI [p] final` with a selective parameter whose default is zero.
-pub(crate) struct CsiSelective(pub u16, pub u8);
-
-// SAFETY: `Writer::csi_selective` writes at most `CSI_LEN` bytes.
-unsafe impl Emit for CsiSelective {
-    #[inline(always)]
-    fn max_len(&self) -> usize {
-        CSI_LEN
-    }
-    #[inline(always)]
-    fn emit(&self, w: &mut Writer<'_>) {
-        w.csi_selective(u32::from(self.0), self.1);
-    }
-}
-
-/// `ESC [` as the low bytes of a little-endian word.
-const CSI: u64 = 0x5B1B;
-
 /// The number of decimal digits of `n`, which must be below 100 000.
 #[inline(always)]
 pub const fn decimal_len(n: u32) -> usize {
     1 + (n >= 10) as usize + (n >= 100) as usize + (n >= 1_000) as usize + (n >= 10_000) as usize
-}
-
-/// The length of `CSI [n] final` as [`Writer::csi`] writes it, which leaves
-/// out a parameter of one.
-#[inline(always)]
-pub const fn csi_len(n: u32) -> usize {
-    if n == 1 { 3 } else { 3 + decimal_len(n) }
-}
-
-/// The most bytes [`Writer::csi`] and [`Writer::csi_selective`] write.
-pub const CSI_LEN: usize = 2 + MAX_DIGITS + 1;
-
-/// The most bytes [`Writer::csi2`] writes.
-pub const CSI2_LEN: usize = 2 + MAX_DIGITS + 1 + MAX_DIGITS + 1;
-
-/// Define CSI sequences whose one parameter is a count with a default of
-/// one.
-///
-/// No sequence expresses a count of zero: the terminal reads `CSI 0 A` and
-/// `CSI A` alike, as one. The types therefore hold a [`NonZeroU16`], and
-/// `new` returns `None` for zero; an `Option` emits nothing when it is
-/// `None`, so `frame.emit(Cuu::new(n))` moves `n` rows or none.
-///
-/// [`NonZeroU16`]: core::num::NonZeroU16
-macro_rules! count_csi {
-    ($($(#[$doc:meta])* $name:ident = $final:literal;)+) => {$(
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct $name(::core::num::NonZeroU16);
-
-        impl $name {
-            /// A count of one, sent as the bare sequence.
-            pub const ONE: Self = Self(::core::num::NonZeroU16::MIN);
-
-            /// A count of `n`, or `None` for zero.
-            #[inline(always)]
-            pub const fn new(n: u16) -> Option<Self> {
-                match ::core::num::NonZeroU16::new(n) {
-                    Some(n) => Some(Self(n)),
-                    None => None,
-                }
-            }
-
-            /// The count.
-            #[inline(always)]
-            pub const fn get(self) -> u16 {
-                self.0.get()
-            }
-
-            /// The number of bytes the sequence takes.
-            #[inline(always)]
-            pub const fn encoded_len(self) -> usize {
-                $crate::ansi::emit::csi_len(self.0.get() as u32)
-            }
-        }
-
-        impl From<::core::num::NonZeroU16> for $name {
-            #[inline(always)]
-            fn from(n: ::core::num::NonZeroU16) -> Self {
-                Self(n)
-            }
-        }
-
-        // SAFETY: `Writer::csi` writes at most `CSI_LEN` bytes.
-        unsafe impl $crate::ansi::emit::Emit for $name {
-            #[inline(always)]
-            fn max_len(&self) -> usize {
-                $crate::ansi::emit::CSI_LEN
-            }
-            #[inline(always)]
-            fn emit(&self, w: &mut $crate::ansi::emit::Writer<'_>) {
-                w.csi(u32::from(self.0.get()), $final);
-            }
-        }
-
-        $crate::ansi::emit::display_via_emit!($name);
-    )+};
-}
-pub(crate) use count_csi;
-
-/// Define CSI sequences whose one parameter is a zero-based coordinate,
-/// sent one-based. The origin is sent as the bare sequence.
-macro_rules! coordinate_csi {
-    ($($(#[$doc:meta])* $name:ident = $final:literal;)+) => {$(
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct $name(pub u16);
-
-        impl $name {
-            /// The number of bytes the sequence takes.
-            #[inline(always)]
-            pub const fn encoded_len(self) -> usize {
-                $crate::ansi::emit::csi_len(self.0 as u32 + 1)
-            }
-        }
-
-        // SAFETY: `Writer::csi` writes at most `CSI_LEN` bytes.
-        unsafe impl $crate::ansi::emit::Emit for $name {
-            #[inline(always)]
-            fn max_len(&self) -> usize {
-                $crate::ansi::emit::CSI_LEN
-            }
-            #[inline(always)]
-            fn emit(&self, w: &mut $crate::ansi::emit::Writer<'_>) {
-                w.csi(u32::from(self.0) + 1, $final);
-            }
-        }
-
-        $crate::ansi::emit::display_via_emit!($name);
-    )+};
-}
-pub(crate) use coordinate_csi;
-
-/// A mask of the low `len` bytes, for `len` up to 7.
-#[inline(always)]
-const fn low_bytes(len: usize) -> u64 {
-    (1u64 << (8 * len)) - 1
 }
 
 /// The most bytes [`digits`] produces.
@@ -684,6 +547,55 @@ unsafe impl<T: Emit> Emit for Option<T> {
     }
 }
 
+impl Encoded for [u8] {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Encoded for str {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<const N: usize> Encoded for [u8; N] {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        N
+    }
+}
+
+impl Encoded for u8 {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        1
+    }
+}
+
+impl Encoded for char {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        self.len_utf8()
+    }
+}
+
+impl<T: Encoded + ?Sized> Encoded for &T {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        (**self).encoded_len()
+    }
+}
+
+impl<T: Encoded> Encoded for Option<T> {
+    #[inline(always)]
+    fn encoded_len(&self) -> usize {
+        self.as_ref().map_or(0, Encoded::encoded_len)
+    }
+}
+
 macro_rules! tuple {
     ($($name:ident)+) => {
         // SAFETY: the bound is the sum of the parts' bounds, and the parts
@@ -700,6 +612,15 @@ macro_rules! tuple {
                 #[allow(non_snake_case)]
                 let ($($name,)+) = self;
                 $($name.emit(w);)+
+            }
+        }
+
+        impl<$($name: Encoded),+> Encoded for ($($name,)+) {
+            #[inline(always)]
+            fn encoded_len(&self) -> usize {
+                #[allow(non_snake_case)]
+                let ($($name,)+) = self;
+                0 $(+ $name.encoded_len())+
             }
         }
     };
@@ -745,50 +666,11 @@ mod tests {
     }
 
     #[test]
-    fn encoded_lengths_match_what_is_written() {
-        use crate::ansi::cursor::{Cha, Cub, Cup};
-        use crate::ansi::screen::{Rep, ScrollRegion};
-        for n in [1u16, 2, 9, 10, 99, 100, 999, 1000, 9999, 10000, 65534] {
-            for m in [0u16, 1, 9, 10, 99, 100, 65534] {
-                let cup = Cup::new(n, m);
-                assert_eq!(cup.encoded_len(), to_vec(&cup).len(), "{n} {m}");
-                let region = ScrollRegion { top: n, bottom: m };
-                assert_eq!(region.encoded_len(), to_vec(&region).len());
-            }
-            let rep = Rep::new(n).unwrap();
-            assert_eq!(rep.encoded_len(), to_vec(&rep).len(), "{n}");
-            let cub = Cub::new(n).unwrap();
-            assert_eq!(cub.encoded_len(), to_vec(&cub).len(), "{n}");
-            assert_eq!(Cha(n).encoded_len(), to_vec(&Cha(n)).len(), "{n}");
-        }
-    }
-
-    #[test]
     fn byte_digits_match_display_for_every_byte() {
         for n in 0..=u8::MAX {
             let (word, len) = byte_digits(n);
             assert_eq!(&word.to_le_bytes()[..len], n.to_string().as_bytes());
             assert_eq!(byte_digits_of(n), (word, len));
-        }
-    }
-
-    /// A parameter equal to its default of one keeps no digits, and the
-    /// final byte lands where the digits would have started.
-    #[test]
-    fn csi_omits_the_default_and_keeps_every_other_value() {
-        struct Param(u32);
-        // SAFETY: `Writer::csi` writes at most `CSI_LEN` bytes.
-        unsafe impl Emit for Param {
-            fn max_len(&self) -> usize {
-                CSI_LEN
-            }
-            fn emit(&self, w: &mut Writer<'_>) {
-                w.csi(self.0, b'A');
-            }
-        }
-        assert_eq!(to_vec(&Param(1)), b"\x1b[A");
-        for n in [0, 2, 9, 10, 99, 100, 65_535, 65_536, 99_999] {
-            assert_eq!(to_vec(&Param(n)), format!("\x1b[{n}A").as_bytes());
         }
     }
 

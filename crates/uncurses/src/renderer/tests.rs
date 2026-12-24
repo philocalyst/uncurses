@@ -8,10 +8,23 @@
 use std::sync::Arc;
 
 use super::{Canvas, Glyph, Pen, Placement};
+use crate::ansi::c0::{Bs, Lf};
+use crate::ansi::cursor::{Cha, Cub, Cuf, Cup, Decrc, Decsc, Ri};
+use crate::ansi::emit::{assert_sent, holds, seq};
+use crate::ansi::hyperlink::CloseLink;
+use crate::ansi::mode::{Mode, ResetMode, SetMode};
+use crate::ansi::params::ControlSequence;
+use crate::ansi::screen::{Dch, Dl, Ech, Ed, El, Ich, Il, Rep, ScrollRegion, Sd, Su};
+use crate::ansi::sequence::spell;
+use crate::ansi::text::{TokenKind, WidthMode, tokenize};
 use crate::color::{Color, Profile};
 use crate::renderer::Optimizations;
 use crate::renderer::Renderer;
-use crate::style::{Link, Style, UnderlineStyle};
+use crate::style::sgr::RESET;
+use crate::style::{Link, Style, StyleDiff, UnderlineStyle};
+
+/// How many terminals each fuzz draws on: a release build has time for more.
+const ROUNDS: u64 = if cfg!(debug_assertions) { 20 } else { 400 };
 
 /// A canvas and the emulator its output feeds.
 struct Harness {
@@ -21,6 +34,8 @@ struct Harness {
     out: Vec<u8>,
     profile: Profile,
     onlcr: bool,
+    /// What the screen shows where the canvas never painted.
+    behind: &'static str,
 }
 
 impl Harness {
@@ -36,7 +51,40 @@ impl Harness {
             profile: Profile::TrueColor,
             // The canvas assumes a cooked terminal unless told otherwise.
             onlcr: true,
+            behind: "",
         }
+    }
+
+    /// Put the canvas on a screen full of what another writer drew.
+    fn share(&mut self, behind: &'static str) {
+        let row = behind.repeat(self.canvas.width().into());
+        for y in 0..self.canvas.height() {
+            self.vt.process(&seq![Cup::new(y, 0), row.as_str()]);
+        }
+        self.behind = behind;
+    }
+
+    /// Resize the canvas and the screen, which keeps what still fits.
+    fn resize(&mut self, width: u16, height: u16) {
+        // `vt100` keeps the half of a wide glyph a narrower screen cuts, and
+        // reads past the row to erase it.
+        self.vt.process(&seq![Decsc]);
+        for y in 0..self.canvas.height() {
+            self.vt.process(&seq![Cup::new(y, width - 1), " "]);
+        }
+        self.vt.process(&seq![Decrc]);
+        self.vt.set_size(height, width);
+        self.canvas.resize(width, height);
+        self.renderer.invalidate();
+    }
+
+    /// Take the cursor to the first cell, with the default pen.
+    fn home(&mut self) {
+        self.out.clear();
+        self.renderer.reset_pen(&mut self.out);
+        self.renderer
+            .place_cursor(&self.canvas, &mut self.out, 0, 0);
+        self.feed();
     }
 
     /// Render, feed the emulator, and return the bytes.
@@ -47,76 +95,46 @@ impl Harness {
         &self.out
     }
 
-    /// Feed the bytes in `out` to the emulator, as the terminal sees them,
-    /// checking each edit at the point the terminal reaches it.
+    /// Feed `out` to the emulator a token at a time, as the terminal sees
+    /// it: a line feed as the driver cooks it, and what `vt100` lacks in
+    /// terms it knows. Each edit is held on the way to what every terminal
+    /// needs of it.
     fn feed(&mut self) {
-        self.strict_check();
-    }
-
-    /// Feed `out` an edit at a time, checking before each what every
-    /// terminal needs: a `REP` never reaches the last column; no erase or
-    /// character edit while the cursor waits to wrap; erases with no
-    /// reverse or underline; character, line, and scroll edits with the
-    /// default background and no reverse.
-    fn strict_check(&mut self) {
-        let (edits, tail) = split_edits(&self.out, self.onlcr);
-        let w = self.canvas.width();
-        if w == 0 {
-            self.vt
-                .process(&cooked(expand_repeats(&self.out), self.onlcr));
-            return;
-        }
-        for Edit {
-            before,
-            final_byte,
-            n,
-        } in edits
-        {
-            self.vt.process(&before);
-            let s = self.vt.screen();
-            let (_, col) = s.cursor_position();
-            let ctx = || {
-                format!(
-                    "final {:?} n {n} col {col} w {w} bytes {:?}",
-                    final_byte as char,
-                    String::from_utf8_lossy(&self.out)
-                )
-            };
-            match final_byte {
-                b'b' => {
-                    assert!(col < w, "REP after a glyph in the last column: {}", ctx());
-                    assert!(
-                        usize::from(col) + n < usize::from(w),
-                        "REP reaches the last column: {}",
-                        ctx()
-                    );
-                }
-                b'X' | b'K' | b'J' | b'@' | b'P' => {
-                    assert!(col < w, "edit in pending wrap: {}", ctx());
-                    assert!(
-                        !s.inverse() && !s.underline(),
-                        "edit with reverse or underline: {}",
-                        ctx()
-                    );
-                    if matches!(final_byte, b'@' | b'P') {
-                        assert!(
-                            s.bgcolor() == vt100::Color::Default,
-                            "ICH/DCH with a background: {}",
-                            ctx()
-                        );
+        let mut last = None;
+        for token in tokenize(&self.out, WidthMode::Wc, false) {
+            let csi = token.bytes.strip_prefix(spell!(CSI));
+            let csi = csi.and_then(ControlSequence::parse);
+            let (screen, before) = (self.vt.screen(), last.take());
+            let (_, col) = screen.cursor_position();
+            let translated = match csi {
+                Some((csi, _)) => {
+                    let n = csi.params().get(0).unwrap_or(1).max(1) as u16;
+                    if let Some(broken) = broken_rule(csi.final_byte(), n, col, screen) {
+                        let bytes = String::from_utf8_lossy(&self.out);
+                        panic!("{broken}: {token:?} at column {col} of {bytes:?}");
+                    }
+                    match csi.final_byte() {
+                        b'b' => {
+                            let glyph: &str = before.expect("REP must follow a glyph");
+                            glyph.repeat(n.into()).into_bytes()
+                        }
+                        b'Z' => {
+                            let mut stops = (0..col).rev().filter(|x| x % 8 == 0);
+                            seq![Cha(stops.nth(usize::from(n) - 1).unwrap_or(0))]
+                        }
+                        _ => token.bytes.to_vec(),
                     }
                 }
-                b'L' | b'M' | b'S' | b'T' => {
-                    assert!(
-                        !s.inverse() && s.bgcolor() == vt100::Color::Default,
-                        "line edit with bg/reverse: {}",
-                        ctx()
-                    );
+                None if token.bytes == b"\n" && self.onlcr => b"\r\n".to_vec(),
+                None => {
+                    if token.kind == TokenKind::Text {
+                        last = std::str::from_utf8(token.bytes).ok();
+                    }
+                    token.bytes.to_vec()
                 }
-                _ => {}
-            }
+            };
+            self.vt.process(&translated);
         }
-        self.vt.process(&tail);
     }
 
     /// Assert the emulator shows the painted frame.
@@ -128,7 +146,7 @@ impl Harness {
                 let cell = screen.cell(y, x).unwrap();
                 let Some((glyph, pen)) = self.canvas.get(x, y) else {
                     // Never painted on a shared screen: still what was there.
-                    if cell.contents() != "#" {
+                    if cell.contents().trim_end() != self.behind {
                         panic!(
                             "unpainted cell changed at ({x}, {y}) {context}\n{}",
                             self.dump()
@@ -214,158 +232,25 @@ impl Harness {
     }
 }
 
-/// A sequence that edits or repeats, with the bytes before it as the
-/// terminal sees them, repeats spelled out and line feeds cooked.
-struct Edit {
-    before: Vec<u8>,
-    final_byte: u8,
-    n: usize,
-}
-
-/// `bytes` with each line feed preceded by a carriage return, as a
-/// terminal driver with ONLCR does, when `onlcr`.
-fn cooked(bytes: Vec<u8>, onlcr: bool) -> Vec<u8> {
-    if !onlcr {
-        return bytes;
-    }
-    let mut cooked = Vec::with_capacity(bytes.len());
-    for b in bytes {
-        if b == b'\n' {
-            cooked.push(b'\r');
-        }
-        cooked.push(b);
-    }
-    cooked
-}
-
-/// Split `bytes` before every CSI that edits or repeats, and the bytes
-/// after the last of them.
-fn split_edits(bytes: &[u8], onlcr: bool) -> (Vec<Edit>, Vec<u8>) {
-    let cook = |piece: Vec<u8>| cooked(piece, onlcr);
-    let mut pieces = Vec::new();
-    // Bytes to feed before the next piece's own bytes: a REP's copies.
-    let mut carry: Vec<u8> = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            let end = i
-                + 2
-                + bytes[i + 2..]
-                    .iter()
-                    .position(|b| (0x40..=0x7e).contains(b))
-                    .unwrap();
-            let f = bytes[end];
-            if b"bXKJ@PLMST".contains(&f) {
-                let n: usize = std::str::from_utf8(&bytes[i + 2..end])
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(1);
-                let mut piece = std::mem::take(&mut carry);
-                piece.extend(cook(expand_repeats(&bytes[start..i])));
-                pieces.push(Edit {
-                    before: piece,
-                    final_byte: f,
-                    n,
-                });
-                if f == b'b' {
-                    let mut g = i - 1;
-                    while (bytes[g] & 0xC0) == 0x80 {
-                        g -= 1;
-                    }
-                    for _ in 0..n {
-                        carry.extend_from_slice(&bytes[g..i]);
-                    }
-                    start = end + 1;
-                } else {
-                    start = i;
-                }
-                i = end + 1;
-                continue;
-            }
-            i = end + 1;
-        } else {
-            i += 1;
-        }
-    }
-    let mut tail = carry;
-    tail.extend(cook(expand_repeats(&bytes[start..])));
-    (pieces, tail)
-}
-
-/// `bytes` with every `REP` spelled out as copies of the glyph before it,
-/// which a `REP` must follow directly.
-fn expand_repeats(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    // Where the last glyph written starts in `out`, while it is the last
-    // thing written.
-    let mut last: Option<usize> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x1b if bytes.get(i + 1) == Some(&b'[') => {
-                let end = i
-                    + 2
-                    + bytes[i + 2..]
-                        .iter()
-                        .position(|b| (0x40..=0x7e).contains(b))
-                        .unwrap();
-                if bytes[end] == b'b' {
-                    let n: usize = std::str::from_utf8(&bytes[i + 2..end])
-                        .unwrap()
-                        .parse()
-                        .unwrap_or(1);
-                    let start = last.expect("REP must follow a glyph");
-                    let glyph = out[start..].to_vec();
-                    for _ in 0..n {
-                        out.extend_from_slice(&glyph);
-                    }
-                    // `vt100` would see the copies as the last glyph.
-                    last = Some(out.len() - glyph.len());
-                } else {
-                    out.extend_from_slice(&bytes[i..=end]);
-                    last = None;
-                }
-                i = end + 1;
-            }
-            0x1b if bytes.get(i + 1) != Some(&b']') => {
-                // A two-byte escape, such as a reverse index.
-                out.extend_from_slice(&bytes[i..i + 2]);
-                last = None;
-                i += 2;
-            }
-            0x1b => {
-                // OSC 8 runs to `ESC \`.
-                let end = i
-                    + 2
-                    + bytes[i + 2..]
-                        .windows(2)
-                        .position(|w| w == b"\x1b\\")
-                        .unwrap()
-                    + 2;
-                out.extend_from_slice(&bytes[i..end]);
-                last = None;
-                i = end;
-            }
-            b if b < 0x20 || b == 0x7f => {
-                out.push(b);
-                last = None;
-                i += 1;
-            }
-            b => {
-                let len = match b {
-                    0xf0.. => 4,
-                    0xe0.. => 3,
-                    0xc0.. => 2,
-                    _ => 1,
-                };
-                last = Some(out.len());
-                out.extend_from_slice(&bytes[i..i + len]);
-                i += len;
-            }
-        }
-    }
-    out
+/// What a CSI ending in `f` breaks of what every terminal needs of the
+/// edits: a `REP` never reaches the last column; nothing is erased or
+/// shifted while the cursor waits to wrap, nor in reverse or underlined; and
+/// what opens cells opens them with the default background.
+fn broken_rule(f: u8, n: u16, col: u16, screen: &vt100::Screen) -> Option<&'static str> {
+    let (erases, opens) = (b"XKJ@P".contains(&f), b"@PLMST".contains(&f));
+    let (_, w) = screen.size();
+    [
+        (f == b'b' && col + n >= w, "REP reaches the last column"),
+        (erases && col >= w, "edit in pending wrap"),
+        (erases && screen.underline(), "edit with an underline"),
+        ((erases || opens) && screen.inverse(), "edit in reverse"),
+        (
+            opens && screen.bgcolor() != vt100::Color::Default,
+            "cells opened with a background",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(broken, rule)| broken.then_some(rule))
 }
 
 fn vt_color(color: Option<Color>) -> vt100::Color {
@@ -541,19 +426,30 @@ fn log_frame(canvas: &mut Canvas, first_line: usize, status: Pen) {
 
 #[test]
 fn a_log_that_grows_by_a_line_scrolls_its_region() {
-    // With line edits, a delete at the top and an insert above the status
-    // bar move the lines; without them, a scroll region does. Either opens
+    // Line edits and a scroll region both move the lines, and the cursor's
+    // place decides which is shorter: a delete at the top and an insert
+    // above the status bar going up, the region coming back. Either opens
     // a default blank row, so the status bar's reverse pen is reset first.
+    const LOG: ScrollRegion = ScrollRegion {
+        top: 0,
+        bottom: Some(10),
+    };
     for (optimizations, up, down) in [
         (
             Optimizations::default(),
-            &b"\x1b[m\x1b[H\x1b[M\x1b[11H\x1b[L"[..],
-            &b"\x1b[m\x1bM\r\x1b[M\x1b[H\x1b[L"[..],
+            seq![
+                RESET,
+                Cup::new(0, 0),
+                Dl::new(1),
+                Cup::new(10, 0),
+                Il::new(1)
+            ],
+            seq![RESET, LOG, Sd::new(1), ScrollRegion::SCREEN],
         ),
         (
             Optimizations::default().difference(Optimizations::IL_DL),
-            b"\x1b[m\x1b[1;11r\x1b[S\x1b[r",
-            b"\x1b[m\x1b[1;11r\x1b[T\x1b[r",
+            seq![RESET, LOG, Su::new(1), ScrollRegion::SCREEN],
+            seq![RESET, LOG, Sd::new(1), ScrollRegion::SCREEN],
         ),
     ] {
         let mut h = Harness::new(60, 12);
@@ -568,7 +464,7 @@ fn a_log_that_grows_by_a_line_scrolls_its_region() {
         // The moved lines are scrolled, not repainted, and the status bar
         // is left alone.
         let text = String::from_utf8_lossy(&bytes);
-        assert!(bytes.starts_with(up), "{text:?}");
+        assert!(bytes.starts_with(&up), "{text:?}");
         assert!(bytes.len() < 90, "{} bytes: {text:?}", bytes.len());
 
         // Moving back down scrolls the other way.
@@ -576,7 +472,7 @@ fn a_log_that_grows_by_a_line_scrolls_its_region() {
         let bytes = h.render().to_vec();
         h.assert_shown("scrolled back");
         let text = String::from_utf8_lossy(&bytes);
-        assert!(bytes.starts_with(down), "{text:?}");
+        assert!(bytes.starts_with(&down), "{text:?}");
     }
 }
 
@@ -618,7 +514,7 @@ fn the_whole_screen_scrolls_from_its_edges() {
     paint(&mut h, 10);
     assert_eq!(paint(&mut h, 11), b"\r\nwhiskey quebec");
     h.assert_shown("up");
-    assert_eq!(paint(&mut h, 10), b"\x1b[H\x1bMkilo bravo");
+    assert_sent!(paint(&mut h, 10), Cup::new(0, 0), Ri, "kilo bravo");
     h.assert_shown("down");
 }
 
@@ -670,24 +566,36 @@ fn the_pen_carries_over_between_renders() {
     let mut h = Harness::new(20, 2);
     let red = h.canvas.pen(&Style::new().fg(Color::Red));
     h.canvas.put_str(0, 0, "a", red);
-    assert_eq!(h.render(), b"\x1b[m\x1b[H\x1b[2J\x1b[31ma");
+    assert_sent!(
+        h.render(),
+        RESET,
+        Cup::new(0, 0),
+        Ed::Below,
+        Style::new().fg(Color::Red),
+        "a"
+    );
     h.canvas.put_str(1, 0, "b", red);
     assert_eq!(h.render(), b"b");
     h.assert_shown("carried pen");
     // Handing the terminal back resets the pen once.
     h.out.clear();
     h.renderer.reset_pen(&mut h.out);
-    assert_eq!(h.out, b"\x1b[m");
+    assert_sent!(h.out, RESET);
     h.out.clear();
     h.renderer.reset_pen(&mut h.out);
     assert!(h.out.is_empty());
     h.canvas.put_str(2, 0, "c", red);
-    assert_eq!(h.render(), b"\x1b[31mc");
-    // A pen someone else set is not trusted.
-    h.vt.process(b"\x1b[1;4m");
+    assert_sent!(h.render(), Style::new().fg(Color::Red), "c");
+    // A pen someone else set is not trusted, nor a link they may have
+    // opened.
+    h.vt.process(&seq![Style::new().bold().underline()]);
     h.renderer.forget_pen();
     h.canvas.put_str(3, 0, "d", red);
-    assert_eq!(h.render(), b"\x1b[0;31md");
+    let again = StyleDiff {
+        from: Style::new().bold(),
+        to: Style::new().fg(Color::Red),
+    };
+    assert_sent!(h.render(), again, CloseLink, "d");
     h.assert_shown("after someone else's pen");
 }
 
@@ -701,7 +609,14 @@ fn pens_a_profile_draws_alike_need_no_change() {
     let b = h.canvas.pen(&Style::new().fg(Color::Rgb(254, 1, 1)));
     h.canvas.put_str(0, 0, "a", a);
     h.canvas.put_str(1, 0, "b", b);
-    assert_eq!(h.render(), b"\x1b[m\x1b[H\x1b[2J\x1b[38;5;196mab");
+    assert_sent!(
+        h.render(),
+        RESET,
+        Cup::new(0, 0),
+        Ed::Below,
+        Style::new().fg(Color::Indexed(196)),
+        "ab"
+    );
     h.assert_shown("reduced pens");
 }
 
@@ -733,28 +648,6 @@ fn clusters_are_kept_whole_around_the_single_scalar_path() {
 }
 
 #[test]
-fn random_frames_render_to_what_is_painted() {
-    for (width, height) in [(1, 1), (2, 3), (13, 5), (40, 12), (80, 3)] {
-        let mut state = 0x2545_f491_4f6c_dd1d ^ u64::from(width) << 32 ^ u64::from(height);
-        let mut h = Harness::new(width, height);
-        let pens = pens(&mut h.canvas);
-        for frame in 0..300 {
-            paint_randomly(&mut h.canvas, &pens, &mut state);
-            h.render();
-            h.assert_shown(&format!("{width}x{height} frame {frame}"));
-            // Nothing changed, so nothing is written.
-            h.out.clear();
-            h.renderer.render(&mut h.canvas, &mut h.out);
-            assert!(
-                h.out.is_empty(),
-                "idle render wrote {:?}",
-                String::from_utf8_lossy(&h.out)
-            );
-        }
-    }
-}
-
-#[test]
 fn repainting_the_same_frame_writes_nothing() {
     let mut h = Harness::new(20, 4);
     let pen = h.canvas.pen(&Style::new().fg(Color::Green));
@@ -771,7 +664,7 @@ fn a_single_change_writes_a_move_and_the_glyph() {
     h.canvas.put_str(0, 0, "hello", Pen::DEFAULT);
     h.render();
     h.canvas.put_str(40, 12, "x", Pen::DEFAULT);
-    assert_eq!(h.render(), b"\x1b[13;41Hx");
+    assert_sent!(h.render(), Cup::new(12, 40), "x");
     h.assert_shown("single change");
 }
 
@@ -793,9 +686,9 @@ fn a_blank_tail_is_erased_instead_of_written() {
     h.canvas.put_str(0, 0, &"x".repeat(80), Pen::DEFAULT);
     h.render();
     h.canvas.fill(10, 0, 70, Glyph::SPACE, blue);
-    // The cursor waits past the last column, so a carriage return and a
-    // forward move beat an absolute one.
-    assert_eq!(h.render(), b"\r\x1b[10C\x1b[44m\x1b[K");
+    // The cursor waits past the last column, and naming the column ends
+    // the wait.
+    assert_sent!(h.render(), Cha(10), Style::new().bg(Color::Blue), El::Right);
     h.assert_shown("blank tail");
 }
 
@@ -808,7 +701,7 @@ fn a_cleared_frame_is_one_erase() {
     }
     h.render();
     h.canvas.clear();
-    assert_eq!(h.render(), b"\x1b[H\x1b[J");
+    assert_sent!(h.render(), Cup::new(0, 0), Ed::Below);
     h.assert_shown("cleared");
 }
 
@@ -822,7 +715,7 @@ fn rows_that_went_blank_at_the_bottom_are_one_erase() {
     for y in 4..10 {
         h.canvas.fill(0, y, 40, Glyph::SPACE, Pen::DEFAULT);
     }
-    assert_eq!(h.render(), b"\x1b[5H\x1b[J");
+    assert_sent!(h.render(), Cup::new(4, 0), Ed::Below);
     h.assert_shown("bottom blank");
 }
 
@@ -833,8 +726,8 @@ fn a_long_blank_run_inside_a_row_is_erased_in_place() {
     h.canvas.put_str(0, 0, &row, Pen::DEFAULT);
     h.render();
     h.canvas.fill(10, 0, 30, Glyph::SPACE, Pen::DEFAULT);
-    // From past the full row: a carriage return and a forward move.
-    assert_eq!(h.render(), b"\r\x1b[10C\x1b[30X");
+    // From past the full row, naming the column ends the wait.
+    assert_sent!(h.render(), Cha(10), Ech::new(30));
     h.assert_shown("interior blanks");
 }
 
@@ -883,7 +776,7 @@ fn the_cursor_is_placed_from_where_rendering_left_it() {
     h.renderer.invalidate_tracked_cursor();
     h.out.clear();
     h.renderer.place_cursor(&h.canvas, &mut h.out, 11, 3);
-    assert_eq!(h.out, b"\x1b[4;12H");
+    assert_sent!(h.out, Cup::new(3, 11));
 }
 
 #[test]
@@ -891,10 +784,11 @@ fn an_assumed_blank_screen_redraws_only_what_is_not_blank() {
     let mut h = Harness::new(20, 3);
     h.canvas.put_str(2, 1, "kept", Pen::DEFAULT);
     h.render();
-    h.vt.process(b"\x1b[2J");
+    h.vt.process(&seq![Ed::All]);
     h.renderer.assume_blank();
-    // The pen is taken back: the erase came from someone else.
-    assert_eq!(h.render(), b"\x1b[2;3H\x1b[mkept");
+    // The pen is taken back, and a link closed: the erase came from
+    // someone else.
+    assert_sent!(h.render(), Cup::new(1, 2), RESET, CloseLink, "kept");
     h.assert_shown("after clear");
 }
 
@@ -964,7 +858,7 @@ fn compacting_keeps_live_pens_and_retires_the_rest() {
     let red = h.canvas.pen(&Style::new().fg(Color::Red));
     h.canvas.put_str(0, 0, "y", red);
     let bytes = String::from_utf8_lossy(h.render()).into_owned();
-    assert!(bytes.contains("\x1b]8;;\x1b\\"), "{bytes:?}");
+    assert!(bytes.contains(&CloseLink.to_string()), "{bytes:?}");
     h.assert_shown("after compacting");
 
     let other = Canvas::new(1, 1).linked_pen(&Style::new(), &link("https://other.example"));
@@ -1098,7 +992,7 @@ fn a_kept_pen_is_set_again_after_an_outside_erase() {
     let red = h.canvas.pen(&Style::new().fg(Color::Red));
     h.canvas.put_str(0, 0, "ab", red);
     h.render();
-    h.vt.process(b"\x1b[m\x1b[2J");
+    h.vt.process(&seq![RESET, Ed::All]);
     h.renderer.assume_blank();
     h.render();
     h.assert_shown("after an outside erase");
@@ -1154,11 +1048,181 @@ fn resizing_keeps_what_fits_and_repaints() {
     assert_eq!(h.canvas.get(7, 1).unwrap().0.width(), 2);
 }
 
+/// Pens reduced to a palette follow the canvas as it grows, and as an
+/// inline band releases rows, whose colors leave with them.
 #[test]
-#[ignore = "long fuzz; run with --ignored"]
+fn reduced_pens_follow_the_canvas_through_resizes_and_released_rows() {
+    let mut h = Harness::new(1, 1);
+    h.profile = Profile::Ansi256;
+    h.renderer.set_color_profile(Profile::Ansi256);
+    let red = h.canvas.pen(&Style::new().fg(Color::Rgb(200, 40, 40)));
+    h.canvas.put_str(0, 0, "a", red);
+    h.render();
+    for (width, height) in [(1, 2), (3, 2)] {
+        h.canvas.resize(width, height);
+        h.vt.set_size(height, width);
+        h.canvas.put_str(0, height - 1, "bcd", red);
+        h.render();
+        h.assert_shown(&format!("grown to {width}x{height}"));
+    }
+    // A band of a red row over a blue one gives up the red row; a sparse
+    // change to the blue row leaves the rest of it blue.
+    let mut h = Harness::new(8, 2);
+    h.profile = Profile::Ansi256;
+    h.renderer.set_color_profile(Profile::Ansi256);
+    h.renderer.set_placement(Placement::Inline);
+    h.renderer
+        .set_optimizations(Optimizations::xterm() | Optimizations::BCE);
+    let on = |h: &mut Harness, (r, g, b)| h.canvas.pen(&Style::new().bg(Color::Rgb(r, g, b)));
+    let (red, blue) = (on(&mut h, (200, 30, 30)), on(&mut h, (30, 30, 200)));
+    h.canvas.put_str(0, 0, "        ", red);
+    h.canvas.put_str(0, 1, "        ", blue);
+    h.render();
+    h.canvas.drop_rows(1);
+    h.renderer.release_rows(1);
+    h.canvas.put_str(0, 0, "     ", red);
+    h.out.clear();
+    h.renderer.render(&mut h.canvas, &mut h.out);
+    let blue = h.canvas.get(7, 0).unwrap().1.reduced(Profile::Ansi256);
+    assert_eq!(
+        h.renderer.projection.pens.get(7).copied().unwrap_or(blue),
+        blue
+    );
+    assert!(
+        !holds(&h.out, &seq![El::Right]),
+        "{:?}",
+        h.out.escape_ascii().to_string()
+    );
+}
+
+/// A band that gives up rows without keeping an image, and one that waits
+/// to wrap when its width goes to zero, render without panicking.
+#[test]
+fn a_band_shrinks_to_nothing_without_an_image() {
+    let mut h = Harness::new(8, 3);
+    h.renderer.set_placement(Placement::Inline);
+    h.renderer.set_history(crate::renderer::History::Damage);
+    for y in 0..3 {
+        h.canvas.put_str(0, y, "abcdefgh", Pen::DEFAULT);
+    }
+    h.render();
+    h.canvas.resize(8, 2);
+    h.render();
+    h.canvas.resize(0, 2);
+    h.render();
+    h.canvas.resize(4, 1);
+    h.canvas.put_str(0, 0, "wxyz", Pen::DEFAULT);
+    h.render();
+}
+
+/// Without autowrap the last column holds the cursor: it waits for no
+/// wrap.
+#[test]
+fn without_autowrap_the_last_column_holds_the_cursor() {
+    let mut h = Harness::new(10, 2);
+    h.vt.process(&seq![ResetMode(Mode::AUTO_WRAP)]);
+    h.renderer.set_autowrap(false);
+    h.canvas.put_str(0, 0, "abcdefghij", Pen::DEFAULT);
+    h.render();
+    assert_eq!(
+        h.renderer.tracked_cursor(),
+        Some(crate::layout::Position::new(9, 0))
+    );
+    h.canvas.put_str(0, 1, "k", Pen::DEFAULT);
+    h.render();
+    h.assert_shown("after the last column");
+}
+
+/// A synchronized frame that scrolls rows it then repairs keeps its
+/// markers however short; inside an update the caller brackets, a frame
+/// brackets nothing.
+#[test]
+fn a_frame_that_repairs_a_scroll_stays_synchronized() {
+    let rows = |h: &mut Harness, start: usize| {
+        for y in 0..4u16 {
+            let side = char::from(b'A' + y as u8);
+            let line: String = (0..10)
+                .map(|x| char::from(b'a' + ((x * 3 + (usize::from(y) + start) * 7) % 26) as u8))
+                .collect();
+            h.canvas
+                .put_str(0, y, &format!("{side}|{line}"), Pen::DEFAULT);
+        }
+    };
+    let mut h = Harness::new(12, 4);
+    h.renderer.set_external_sync(false);
+    h.renderer.set_synchronized_output(true);
+    rows(&mut h, 0);
+    h.render();
+    rows(&mut h, 1);
+    let out = h.render().to_vec();
+    let text = out.escape_ascii().to_string();
+    // The rows scrolled with a line feed at the foot, and the side column
+    // they carried is drawn again.
+    assert!(out.len() < 128 && text.contains("A\\r\\nB"), "{text}");
+    assert!(
+        out.starts_with(&seq![SetMode(Mode::SYNCHRONIZED_OUTPUT)]),
+        "{text}"
+    );
+    h.assert_shown("after a repaired scroll");
+    h.renderer.set_external_sync(true);
+    rows(&mut h, 2);
+    let out = h.render().to_vec();
+    assert!(
+        !holds(&out, b"2026"),
+        "{:?}",
+        out.escape_ascii().to_string()
+    );
+}
+
+/// Forgetting cells another writer drew over draws them again, though the
+/// canvas did not change.
+#[test]
+fn forgotten_cells_are_drawn_again_from_the_image() {
+    let mut h = Harness::new(10, 2);
+    h.canvas.put_str(0, 0, "hello", Pen::DEFAULT);
+    h.render();
+    h.vt.process(&seq![Cup::new(0, 1), "X"]);
+    h.renderer.forget_cells(1, 0, 1);
+    h.render();
+    h.assert_shown("forgotten cell");
+    assert_eq!(h.render(), b"");
+}
+
+/// Rows a screen gains show what the terminal had there, which the
+/// renderer never erased: blanks painted there are drawn.
+#[test]
+fn rows_a_shared_screen_gains_are_drawn() {
+    let mut h = Harness::new(4, 2);
+    h.renderer.set_placement(Placement::Shared);
+    h.vt.process(&seq![Cup::new(1, 0), "####"]);
+    h.canvas.resize(4, 1);
+    h.canvas.put_str(0, 0, "ab", Pen::DEFAULT);
+    h.render();
+    h.canvas.resize(4, 2);
+    h.canvas.put_str(0, 1, "    ", Pen::DEFAULT);
+    h.render();
+    assert_eq!(h.vt.screen().contents_between(1, 0, 1, 4).trim_end(), "");
+}
+
+/// Compacting a canvas this renderer did not draw last leaves what it
+/// knows of the one it did.
+#[test]
+fn compacting_another_canvas_keeps_the_drawn_one_exact() {
+    let mut h = Harness::new(8, 1);
+    h.canvas.put_str(0, 0, "e\u{301}", Pen::DEFAULT);
+    h.render();
+    let mut other = Canvas::new(8, 1);
+    other.put_str(0, 0, "o\u{308}a\u{301}", Pen::DEFAULT);
+    h.renderer.compact(&mut other);
+    h.canvas.put_str(2, 0, "u\u{308}", Pen::DEFAULT);
+    h.render();
+    h.assert_shown("after compacting another canvas");
+}
+
+#[test]
 fn fuzz_random_frames_with_resizes() {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for round in 0..400 {
+    for round in 0..ROUNDS {
         let (mut width, mut height) = (
             1 + (next(&mut state) % 90) as u16,
             1 + (next(&mut state) % 30) as u16,
@@ -1193,9 +1257,7 @@ fn fuzz_random_frames_with_resizes() {
             if next(&mut state).is_multiple_of(50) {
                 width = 1 + (next(&mut state) % 90) as u16;
                 height = 1 + (next(&mut state) % 30) as u16;
-                h.canvas.resize(width, height);
-                h.renderer.invalidate();
-                h.vt.set_size(height, width);
+                h.resize(width, height);
             }
             if next(&mut state).is_multiple_of(97) {
                 h.renderer.invalidate();
@@ -1208,7 +1270,7 @@ fn fuzz_random_frames_with_resizes() {
                 h.renderer.reset_pen(&mut h.out);
                 h.feed();
                 if next(&mut state).is_multiple_of(2) {
-                    h.vt.process(b"\x1b[1;7;41m");
+                    h.vt.process(&seq![Style::new().bold().reverse().bg(Color::Red)]);
                     h.renderer.forget_pen();
                 }
             }
@@ -1216,15 +1278,16 @@ fn fuzz_random_frames_with_resizes() {
                 "round {round} {width}x{height} frame {frame} {optimizations:?} {:?}",
                 h.profile
             ));
+            // Nothing changed, so nothing is written.
+            assert_sent!(h.render(), "");
         }
     }
 }
 
 #[test]
-#[ignore = "long fuzz; run with --ignored"]
 fn fuzz_painting_over_a_shared_screen() {
     let mut state = 0x6a09_e667_f3bc_c908u64;
-    for round in 0..400 {
+    for round in 0..ROUNDS {
         let (width, height) = (
             1 + (next(&mut state) % 90) as u16,
             1 + (next(&mut state) % 30) as u16,
@@ -1232,14 +1295,7 @@ fn fuzz_painting_over_a_shared_screen() {
         let mut h = Harness::new(width, height);
         h.renderer.set_placement(Placement::Shared);
         h.canvas.unpaint();
-        let fill: Vec<u8> = (0..height)
-            .flat_map(|y| {
-                let mut row = format!("\x1b[{};1H", y + 1).into_bytes();
-                row.extend(std::iter::repeat_n(b'#', usize::from(width)));
-                row
-            })
-            .collect();
-        h.vt.process(&fill);
+        h.share("#");
         h.renderer
             .set_optimizations(Optimizations::modern() | Optimizations::BS);
         h.onlcr = false;
@@ -1247,7 +1303,8 @@ fn fuzz_painting_over_a_shared_screen() {
         for frame in 0..100 {
             if next(&mut state).is_multiple_of(37) {
                 // Someone else resets the pen and erases the screen.
-                h.vt.process(b"\x1b[m\x1b[2J");
+                h.vt.process(&seq![RESET, Ed::All]);
+                h.behind = "";
                 h.renderer.assume_blank();
             }
             for _ in 0..(next(&mut state) % 6) {
@@ -1290,10 +1347,8 @@ fn an_erase_pays_only_against_what_changed() {
     h.canvas.clear();
     h.canvas
         .put_str(1, 0, "NORMAL  19  19,200 cells/frame      ", bar);
-    assert_eq!(
-        h.render(),
-        b"\x1b[2GNORMAL  19  19,200 cells/frame      \x1b[m "
-    );
+    let reading = "NORMAL  19  19,200 cells/frame      ";
+    assert_sent!(h.render(), Cha(1), reading, RESET, " ");
     h.assert_shown("status");
 }
 
@@ -1306,7 +1361,7 @@ fn a_run_stops_for_the_blanks_that_end_the_row() {
     h.render();
     h.canvas.clear();
     h.canvas.put_str(0, 0, "hello", Pen::DEFAULT);
-    assert_eq!(h.render(), b"\rhello\x1b[K");
+    assert_sent!(h.render(), "\rhello", El::Right);
     h.assert_shown("tail");
     // A blank unchanged where the tail starts goes with the rest, erased
     // from where the run leaves the cursor rather than stepped past.
@@ -1314,7 +1369,7 @@ fn a_run_stops_for_the_blanks_that_end_the_row() {
     h.render();
     h.canvas.clear();
     h.canvas.put_str(0, 0, "ABCDEFGH", Pen::DEFAULT);
-    assert_eq!(h.render(), b"\rABCDEFGH\x1b[K");
+    assert_sent!(h.render(), "\rABCDEFGH", El::Right);
     h.assert_shown("tail from the cursor");
 }
 
@@ -1324,8 +1379,11 @@ fn a_run_stops_for_the_blanks_that_end_the_row() {
 #[test]
 fn blanks_inside_a_row_take_the_cheapest_form() {
     for (optimizations, expected) in [
-        (Optimizations::xterm(), &b"\rab\x1b[20X\x1b[20Ccd"[..]),
-        (Optimizations::modern(), &b"\rab \x1b[19bcd"[..]),
+        (
+            Optimizations::xterm(),
+            seq!["\rab", Ech::new(20), Cuf::new(20), "cd"],
+        ),
+        (Optimizations::modern(), seq!["\rab ", Rep::new(19), "cd"]),
     ] {
         let mut h = Harness::new(80, 2);
         h.renderer
@@ -1352,7 +1410,18 @@ fn tabs_move_forward_to_the_stops() {
     for x in [7, 32, 39, 55, 158] {
         h.canvas.put_str(x, 0, "y", Pen::DEFAULT);
     }
-    assert_eq!(h.render(), b"\r\t\x08y\t\t\ty\t\x08y\t\t\x08y\x1b[102Cy");
+    assert_sent!(
+        h.render(),
+        "\r\t",
+        Bs,
+        "y\t\t\ty\t",
+        Bs,
+        "y\t\t",
+        Bs,
+        "y",
+        Cuf::new(102),
+        "y"
+    );
     h.assert_shown("tabs");
 }
 
@@ -1403,8 +1472,8 @@ fn links_at_text(bytes: &[u8], open: &mut Option<String>) -> Vec<(u8, Option<Str
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"\x1b]8;") {
-            let end = i + bytes[i..].windows(2).position(|w| w == b"\x1b\\").unwrap();
+        if bytes[i..].starts_with(spell!(OSC 8 ;)) {
+            let end = i + bytes[i..].windows(2).position(|w| w == spell!(ST)).unwrap();
             let body = String::from_utf8_lossy(&bytes[i + 4..end]).into_owned();
             let url = body
                 .split_once(';')
@@ -1544,12 +1613,10 @@ fn paint_stretches(canvas: &mut Canvas, pens: &[Pen], state: &mut u64, shared: b
 }
 
 #[test]
-#[ignore = "long fuzz; run with --ignored"]
 fn fuzz_profiles_shared_screens_and_stretches() {
     let seed: u64 = 1;
-    let rounds: u64 = 300;
     let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0x1234_5678_9abc_def1);
-    for round in 0..rounds {
+    for round in 0..ROUNDS {
         let (width, height) = if next(&mut state).is_multiple_of(3) {
             (
                 1 + (next(&mut state) % 5) as u16,
@@ -1593,14 +1660,7 @@ fn fuzz_profiles_shared_screens_and_stretches() {
         if shared {
             h.renderer.set_placement(Placement::Shared);
             h.canvas.unpaint();
-            let fill: Vec<u8> = (0..height)
-                .flat_map(|y| {
-                    let mut row = format!("\x1b[{};1H", y + 1).into_bytes();
-                    row.extend(std::iter::repeat_n(b'#', usize::from(width)));
-                    row
-                })
-                .collect();
-            h.vt.process(&fill);
+            h.share("#");
         }
         let pens = stretch_pens(&mut h.canvas);
         for frame in 0..150 {
@@ -1648,10 +1708,10 @@ fn fuzz_profiles_shared_screens_and_stretches() {
 
 #[test]
 #[should_panic(expected = "REP reaches the last column")]
-fn the_strict_check_catches_a_repeat_to_the_edge() {
+fn the_harness_catches_a_repeat_to_the_edge() {
     let mut h = Harness::new(6, 1);
-    h.out = b"\x1b[Hab\x1b[4b".to_vec();
-    h.strict_check();
+    h.out = seq![Cup::new(0, 0), "ab", Rep::new(4)];
+    h.feed();
 }
 
 #[test]
@@ -1676,7 +1736,7 @@ fn line_edits_scroll_without_su_sd() {
     h.assert_shown("vt100 preset scroll");
     let text = String::from_utf8_lossy(&bytes);
     assert!(
-        !text.contains("\x1b[S") && !text.contains("\x1b[2S") && !text.contains("\x1b[T"),
+        !['S', 'T'].iter().any(|scroll| text.contains(*scroll)),
         "SU/SD written to a terminal without them: {text:?}"
     );
 }
@@ -1720,6 +1780,36 @@ fn cursor_addresses_cost_what_they_write() {
     }
 }
 
+/// Unpainted cells stay unpainted when the canvas grows beside them and
+/// when they are only borrowed for editing.
+#[test]
+fn unpainted_cells_stay_unpainted_through_growth_and_borrowing() {
+    use crate::buffer::SurfaceMut;
+    let mut canvas = Canvas::new(1, 1);
+    canvas.unpaint();
+    canvas.resize(2, 1);
+    canvas.put_str(1, 0, "X", Pen::DEFAULT);
+    assert_eq!(canvas.get(0, 0), None);
+    drop(canvas.cell_mut((0, 0).into()).unwrap());
+    assert_eq!(canvas.get(0, 0), None);
+}
+
+/// A cell given more columns than its text draws keeps them as blanks after
+/// it, so what follows lands where the layout put it.
+#[test]
+fn a_cell_wider_than_its_text_keeps_blanks_after_it() {
+    use crate::buffer::SurfaceMut;
+    use crate::cell::Cell;
+    let mut canvas = Canvas::new(4, 1);
+    canvas.set_cell((0, 0).into(), &Cell::new("X", 2));
+    canvas.set_cell((2, 0).into(), &Cell::new("Y", 1));
+    let text = |x| canvas.get(x, 0).map(|(g, _)| canvas.text(g).to_string());
+    assert_eq!(
+        [text(0), text(1), text(2)],
+        [Some("X".into()), Some(" ".into()), Some("Y".into())]
+    );
+}
+
 #[test]
 fn a_shared_canvas_repaints_after_a_resize() {
     let mut canvas = Canvas::new(10, 2);
@@ -1748,10 +1838,10 @@ fn typing_into_a_line_shifts_the_rest() {
     h.canvas.put_str(0, 0, "hello world", Pen::DEFAULT);
     h.render();
     h.canvas.put_str(0, 0, "hello big world", Pen::DEFAULT);
-    assert_eq!(h.render(), b"\x1b[5D\x1b[4@big");
+    assert_sent!(h.render(), Cub::new(5), Ich::new(4), "big");
     h.assert_shown("inserted");
     h.canvas.put_str(0, 0, "hello world    ", Pen::DEFAULT);
-    assert_eq!(h.render(), b"\x1b[3D\x1b[4P");
+    assert_sent!(h.render(), Cub::new(3), Dch::new(4));
     h.assert_shown("deleted");
 }
 
@@ -1765,20 +1855,24 @@ fn shifts_are_found_past_blanks_and_chance_matches() {
         (
             "ab cdefghijklmnop",
             "abX cdefghijklmnop",
-            &b"\rab\x1b[@X"[..],
+            seq!["\rab", Ich::new(1), "X"],
         ),
-        ("abX cdefghijklmnop", "ab cdefghijklmnop ", b"\rab\x1b[P"),
+        (
+            "abX cdefghijklmnop",
+            "ab cdefghijklmnop ",
+            seq!["\rab", Dch::new(1)],
+        ),
         // "word" takes "lowered_" before it; its "o" matches one by chance.
         (
             "  *counts.entry(word).or_insert(0) += 1;",
             "  *counts.entry(lowered_word).or_insert(0) += 1;",
-            b"\x1b[24D\x1b[8@lowered_",
+            seq![Cub::new(24), Ich::new(8), "lowered_"],
         ),
         // A shift that lines up two cells of a row written again anyway.
         (
             "it writes moved and a",
             "next that draws draws of rows of only writes blank keeps rows drew elit",
-            b"\rnext that draws draws of rows of only writes blank keeps rows drew elit",
+            seq!["\rnext that draws draws of rows of only writes blank keeps rows drew elit"],
         ),
     ] {
         let mut h = Harness::new(80, 2);
@@ -1805,10 +1899,10 @@ fn a_run_of_one_glyph_is_repeated() {
     h.renderer
         .set_optimizations(Optimizations::modern() | Optimizations::ONLCR);
     h.canvas.put_str(0, 0, &"=".repeat(30), Pen::DEFAULT);
-    assert!(h.render().ends_with(b"=\x1b[29b"));
+    assert!(h.render().ends_with(&seq!["=", Rep::new(29)]));
     h.assert_shown("ascii");
     h.canvas.put_str(0, 1, &"─".repeat(40), Pen::DEFAULT);
-    assert!(h.render().ends_with("─\x1b[38b─".as_bytes()));
+    assert!(h.render().ends_with(&seq!["─", Rep::new(38), "─"]));
     h.assert_shown("box drawing");
 }
 
@@ -1821,7 +1915,7 @@ fn a_repeat_can_cross_an_unchanged_ascii_byte() {
     h.render();
     h.canvas.put_str(0, 0, "=======", Pen::DEFAULT);
     // Neither changed half would pay for REP alone.
-    assert_eq!(h.render(), b"\r=\x1b[6b");
+    assert_sent!(h.render(), "\r=", Rep::new(6));
     h.assert_shown("repeat across an unchanged cell");
 }
 
@@ -1831,12 +1925,12 @@ fn a_box_edge_repeats_between_its_corners() {
     h.renderer.set_optimizations(Optimizations::modern());
     h.render();
     h.canvas.put_str(0, 0, "┌────────┐", Pen::DEFAULT);
-    assert_eq!(h.render(), "┌─\x1b[7b┐".as_bytes());
+    assert_sent!(h.render(), "┌─", Rep::new(7), "┐");
     h.assert_shown("interior REP");
 }
 
 #[test]
-fn sparse_colors_change_once_per_column_and_finish_in_row_order() {
+fn sparse_colors_change_once_per_column() {
     let mut h = Harness::new(20, 3);
     h.onlcr = false;
     h.renderer
@@ -1852,51 +1946,23 @@ fn sparse_colors_change_once_per_column_and_finish_in_row_order() {
     // orders within a column have this cost.
     assert_eq!(h.render().len(), 27);
     h.assert_shown("two columns");
-    // The next glyph needs neither a move nor a pen change.
-    h.canvas.put_str(9, 2, "c", green);
-    assert_eq!(h.render(), b"c");
-    h.assert_shown("after the route");
 }
 
+/// What a move takes is worked out anew when the terminal's changes.
 #[test]
-fn a_move_can_finish_by_printing_on_either_side_of_the_pen_change() {
-    let mut h = Harness::new(40, 1);
-    let red = h.canvas.pen(&Style::new().fg(Color::Red));
-    let blue = h.canvas.pen(&Style::new().fg(Color::Blue));
-    h.canvas.put_str(1, 0, "ab", red);
-    h.canvas.put_str(4, 0, "cd", red);
-    h.render();
-    h.canvas.put_str(0, 0, "X", red);
-    h.canvas.put_str(3, 0, "Y", blue);
-    h.canvas.put_str(6, 0, "Z", red);
-    assert_eq!(h.render(), b"\rXab\x1b[34mY\x1b[31mcdZ");
-    h.assert_shown("reprinted gaps");
-}
-
-#[test]
-fn recurring_routes_follow_the_current_paint_and_line_discipline() {
+fn routes_follow_the_line_discipline() {
     let mut h = Harness::new(40, 8);
     let raw = Optimizations::BS | Optimizations::TABS | Optimizations::CHA;
-    let red = h.canvas.pen(&Style::new().fg(Color::Red));
-    let blue = h.canvas.pen(&Style::new().fg(Color::Blue));
-    for (frame, text) in ["a", "b", "│", "d", "e", "f"].into_iter().enumerate() {
-        h.onlcr = frame >= 4;
+    for (onlcr, text) in [(false, "a"), (false, "│"), (true, "b"), (false, "c")] {
+        h.onlcr = onlcr;
         h.renderer
-            .set_optimizations(if h.onlcr { Optimizations::ONLCR } else { raw });
-        for y in 0..8 {
-            for x in [8, 24] {
-                let pen = if frame % 2 == 0 { red } else { blue };
-                h.canvas.put_str(x, y, text, pen);
-            }
+            .set_optimizations(if onlcr { Optimizations::ONLCR } else { raw });
+        for (x, y) in (0..8).flat_map(|y| [(8, y), (24, y)]) {
+            h.canvas.put_str(x, y, text, Pen::DEFAULT);
         }
         h.render();
         h.assert_shown("sparse columns");
-        assert_eq!(h.vt.screen().cursor_position(), (7, 25));
-        if h.onlcr {
-            assert!(!h.out.iter().any(|b| matches!(b, 8 | 9)));
-        } else {
-            assert!(h.out.windows(2).any(|bytes| bytes == b"\n\x08"));
-        }
+        assert_eq!(holds(&h.out, &seq![Lf, Bs]), !onlcr);
     }
 }
 
@@ -1915,26 +1981,41 @@ fn a_reused_palette_can_cost_less_than_one_pen_change_per_cell() {
 }
 
 #[test]
-fn a_changed_gap_invalidates_a_cached_approach() {
+fn a_gap_that_came_to_have_its_own_pen_is_not_printed_again() {
     let mut h = Harness::new(40, 2);
     h.renderer
         .set_optimizations(Optimizations::TABS | Optimizations::ONLCR);
     h.render();
-    for x in [9, 17, 25] {
-        h.canvas.put_str(x, 0, "a", Pen::DEFAULT);
-    }
-    assert_eq!(h.render(), b"\t a\t a\t a");
+    let mark = |h: &mut Harness, text| {
+        for x in [9, 17, 25] {
+            h.canvas.put_str(x, 0, text, Pen::DEFAULT);
+        }
+        h.render().to_vec()
+    };
+    assert_sent!(mark(&mut h, "a"), "\t a\t a\t a");
     let red = h.canvas.pen(&Style::new().fg(Color::Red));
     h.canvas.put_str(8, 0, "!", red);
     h.render();
-    h.out.clear();
-    h.renderer.place_cursor(&h.canvas, &mut h.out, 0, 0);
-    h.feed();
-    for x in [9, 17, 25] {
-        h.canvas.put_str(x, 0, "b", Pen::DEFAULT);
-    }
-    h.render();
+    h.home();
+    mark(&mut h, "b");
     h.assert_shown("the first tab stop now has its own pen");
+}
+
+/// A band reaches each row by a line feed, so the writes of one go out
+/// before those of the next. They still leave the pen the next starts with.
+#[test]
+fn a_row_ends_with_the_pen_the_next_one_starts_with() {
+    let mut h = Harness::new(20, 3);
+    h.renderer.set_placement(Placement::Inline);
+    let color = Style::new().fg(Color::Rgb(97, 175, 239));
+    let border = h.canvas.pen(&color);
+    for y in 0..3 {
+        h.canvas.put_str(0, y, "|", border);
+        h.canvas.put_str(2, y, "text", Pen::DEFAULT);
+        h.canvas.put_str(19, y, "|", border);
+    }
+    let next = seq!["text", Cuf::new(13), color, "|\r\n|"];
+    assert!(holds(h.render(), &next), "{}", h.out.escape_ascii());
 }
 
 #[test]
@@ -1946,10 +2027,17 @@ fn a_gap_can_straddle_the_pen_change_and_contain_a_wide_scalar() {
     h.canvas.put_str(2, 0, "b", blue);
     h.canvas.put_str(4, 0, "界", blue);
     h.render();
+    h.home();
     h.canvas.put_str(0, 0, "X", red);
     h.canvas.put_str(3, 0, "Y", blue);
     h.canvas.put_str(6, 0, "Z", blue);
-    assert_eq!(h.render(), "\r\x1b[31mXa\x1b[34mbY界Z".as_bytes());
+    assert_sent!(
+        h.render(),
+        Style::new().fg(Color::Red),
+        "Xa",
+        Style::new().fg(Color::Blue),
+        "bY界Z"
+    );
     h.assert_shown("unchanged glyphs on both sides of SGR");
 }
 
@@ -2001,29 +2089,49 @@ fn scrolling_can_cross_an_edited_row() {
     assert!(n < 190, "wrote {n} bytes");
 }
 
+/// An erase of the rest of a row goes out from any column of blanks before
+/// it, so what follows it on a route used again starts from there too.
 #[test]
-fn a_return_move_beats_pinning_the_last_mark() {
+fn a_route_serves_again_from_another_column() {
+    let mut h = Harness::new(40, 4);
+    h.onlcr = false;
+    h.renderer.set_optimizations(Optimizations::xterm());
+    for x in [6, 8, 5] {
+        for (mark, tail) in [("a", "and a tail"), ("b", "          ")] {
+            h.canvas.put_str(10, 2, mark, Pen::DEFAULT);
+            h.canvas.put_str(0, 1, "text", Pen::DEFAULT);
+            h.canvas.put_str(12, 1, tail, Pen::DEFAULT);
+            h.out.clear();
+            h.renderer.place_cursor(&h.canvas, &mut h.out, x, 1);
+            h.feed();
+            h.render();
+            h.assert_shown("the same writes from another column");
+        }
+    }
+}
+
+#[test]
+fn a_route_ends_wherever_is_cheapest() {
     let mut h = Harness::new(40, 10);
     h.onlcr = false;
     h.renderer.set_placement(Placement::Shared);
     h.canvas.unpaint();
-    h.vt.process(&[b'#'; 400]);
+    h.share("#");
     h.renderer.set_optimizations(
         Optimizations::BS | Optimizations::TABS | Optimizations::CHA | Optimizations::VPA,
     );
-    h.renderer.reset_pen(&mut h.out);
-    h.renderer.place_cursor(&h.canvas, &mut h.out, 0, 0);
-    h.feed();
+    h.home();
     let pen = h.canvas.pen(&Style::new().fg(Color::Rgb(100, 200, 100)));
     for (x, y) in [(3, 2), (37, 2), (4, 3), (25, 3), (15, 4), (24, 4)] {
         h.canvas.put_str(x, y, "x", pen);
     }
-    // The independent subset solver in render_routes prices the cheapest
-    // path ending at the last mark at 48 bytes. A return saves two.
-    assert_eq!(h.render().len(), 46);
+    // The cheapest path that ends at the last mark takes 48 bytes.
+    assert_eq!(h.render().len(), 44);
     h.assert_shown("free final mark");
-    assert_eq!(h.vt.screen().cursor_position(), (4, 25));
-    h.canvas.put_str(25, 4, "!", pen);
+    // The next write goes on from there.
+    let (y, x) = h.vt.screen().cursor_position();
+    assert_ne!((x, y), (25, 4));
+    h.canvas.put_str(x, y, "!", pen);
     assert_eq!(h.render(), b"!");
 }
 
@@ -2105,7 +2213,7 @@ fn swapping_planes_keeps_history_and_returns_the_original_allocations() {
         grid.planes.pens[3].reduced(Profile::Ansi256)
     );
     assert!(out.ends_with(b"!"));
-    assert!(!out.windows(3).any(|s| s == b"[2J"));
+    assert!(!holds(&out, &seq![Cup::new(0, 0), Ed::Below]));
 }
 
 #[test]
@@ -2141,8 +2249,52 @@ fn caret_skips_foreign_text_styled_text_and_partial_wide_cells() {
         h.renderer.place_cursor(&h.canvas, &mut h.out, a, 0);
         h.out.clear();
         h.renderer.place_cursor(&h.canvas, &mut h.out, b, 0);
-        assert_eq!(h.out, b"\x1b[C");
+        assert_sent!(h.out, Cuf::new(1));
     }
+}
+
+#[test]
+fn a_parked_caret_is_saved_and_restored_where_that_is_shorter() {
+    let mut h = Harness::new(80, 24);
+    h.renderer.set_placement(Placement::Fullscreen);
+    h.renderer
+        .set_optimizations(Optimizations::modern() | Optimizations::SC_RC);
+    h.renderer.set_reset_style(true);
+    h.renderer.set_cursor_position((40, 9));
+    let red = h.canvas.pen(&Style::new().fg(Color::Red));
+    let link = h
+        .canvas
+        .linked_pen(&Style::new(), &link("https://example.com"));
+    let mut tick = |x, y, text: &str, pen| {
+        h.canvas.put_str(x, y, text, pen);
+        let out = h.render().to_vec();
+        h.assert_shown(text);
+        assert_eq!(h.vt.screen().cursor_position(), (9, 40), "{text}");
+        assert!(h.vt.screen().fgcolor() == vt100::Color::Default, "{text}");
+        out
+    };
+    tick(0, 0, "first", Pen::DEFAULT);
+    let saved = |out: &[u8]| out.starts_with(&seq![Decsc]) && out.ends_with(&seq![Decrc]);
+    // One restore stands for the move and the reset.
+    let red_fg = Style::new().fg(Color::Red);
+    assert_sent!(
+        tick(79, 23, "1", red),
+        Decsc,
+        Cup::new(23, 79),
+        red_fg,
+        "1",
+        Decrc
+    );
+    assert!(saved(&tick(70, 23, "2", Pen::DEFAULT)));
+    // Beside the caret the way back is shorter, and a link has to be closed
+    // by its own sequence.
+    assert!(!saved(&tick(41, 9, "3", Pen::DEFAULT)));
+    assert!(!saved(&tick(70, 23, "4", link)));
+    // A band shares the saved cursor with whatever else is on the screen.
+    h.renderer.set_placement(Placement::Inline);
+    h.render();
+    h.canvas.put_str(79, 23, "5", red);
+    assert!(!holds(h.render(), &seq![Decsc]));
 }
 
 #[test]
@@ -2216,7 +2368,7 @@ fn history_free_updates_leave_unknown_gaps_and_unpainted_rows_alone() {
     h.renderer.set_placement(Placement::Shared);
     h.canvas.unpaint();
     h.renderer.set_history(crate::renderer::History::Damage);
-    h.vt.process(&[b'#'; 60]);
+    h.share("#");
     h.canvas.put_str(1, 1, "abcdefgh", Pen::DEFAULT);
     h.canvas.put_str(16, 1, "end", Pen::DEFAULT);
     h.render();

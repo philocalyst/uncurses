@@ -6,7 +6,15 @@
 //! exercised and the emitted bytes inspected without a terminal.
 use super::*;
 
+use crate::ansi::c0::{Cr, Lf};
+use crate::ansi::cursor::{Cud, Cuf, Cup, Cuu, Decrc, Decsc, Ri};
+use crate::ansi::emit::{assert_sent, holds, seq, to_vec};
+use crate::ansi::hyperlink::CloseLink;
+use crate::ansi::mode::{BeginSync, EndSync, Mode, ResetMode, SetMode};
+use crate::ansi::screen::{Dl, Ed, El, Ich, Il};
+use crate::ansi::sequence::Control;
 use crate::color::{Color, Profile};
+use crate::style::RESET;
 use crate::text::{TextSurface, WidthMode, WrapMode};
 
 #[test]
@@ -541,10 +549,11 @@ fn fullscreen_diagonal_emits_exact_byte_stream() {
         screen.render().unwrap();
         screen.flush().unwrap();
     }
-    // Hide cursor, reset the unknown background before ED2, then draw
-    // three Xs separated by LF (the column is preserved). No 1049:
-    // switching buffers is the terminal's business, not the renderer's.
-    assert_eq!(s(&buf), "\x1b[?25l\x1b[m\x1b[H\x1b[2JX\nX\nX\x1b[?25h");
+    // Reset the unknown background before ED2, then draw three Xs
+    // separated by LF (the column is preserved); a frame this short needs
+    // no cursor hidden around it. No 1049: switching buffers is the
+    // terminal's business, not the renderer's.
+    assert_sent!(&buf, RESET, Cup::new(0, 0), Ed::Below, "X\nX\nX");
 }
 
 // --- byte-exact: inline "Hello, World!" ---
@@ -566,12 +575,7 @@ fn inline_hello_world_emits_exact_byte_stream() {
     // wipe any prior content from the cursor downward, print, then
     // pad with trailing blank rows. Total `\n` after the initial CR
     // is 23.
-    let mut expected = String::from("\x1b[?25l\r\x1b[JHello, World!\r");
-    for _ in 0..23 {
-        expected.push('\n');
-    }
-    expected.push_str("\x1b[?25h");
-    assert_eq!(s(&buf), expected);
+    assert_sent!(&buf, "\r", Ed::Below, "Hello, World!\r", Lf.times(23));
 }
 
 /// A band reaches each new row by a line feed. An indented row prints its
@@ -591,9 +595,14 @@ fn inline_rows_are_reached_by_the_fewest_bytes() {
         screen.render().unwrap();
         screen.flush().unwrap();
     }
-    assert_eq!(
-        s(&buf),
-        "\x1b[?25l\r\x1b[J\x1b[1;4mname\x1b[m\r\n  body\r\n\x1b[?25h"
+    assert_sent!(
+        &buf,
+        "\r",
+        Ed::Below,
+        Style::new().bold().underline(),
+        "name",
+        RESET,
+        "\r\n  body\r\n"
     );
 }
 
@@ -791,32 +800,74 @@ fn clearing_desired_cursor_emits_nothing_on_cursor_only_frame() {
     );
 }
 
+/// Paint more than a short frame's worth of text, so the frame is wrapped.
+fn paint_long_frame<W: Write>(screen: &mut Screen<W>) {
+    for y in 0..4 {
+        screen.set_str((0, y), &"frame ".repeat(10), crate::style::Style::default());
+    }
+}
+
+#[test]
+fn a_short_frame_goes_out_without_its_bracket() {
+    // A typed character reaches the terminal in one short write that no
+    // terminal shows half done, with or without synchronized output.
+    for sync in [false, true] {
+        let mut screen = Screen::for_test(Vec::new(), (80, 24));
+        screen.set_synchronized_output(sync);
+        paint_long_frame(&mut screen);
+        screen.render().unwrap();
+        screen.writer_mut().clear();
+        screen.set_str((10, 5), "x", crate::style::Style::default());
+        screen.render().unwrap();
+        let out = s(screen.writer());
+        assert!(
+            out.ends_with('x') && !out.contains('?'),
+            "sync {sync}: {out:?}"
+        );
+    }
+}
+
 #[test]
 fn sync_frame_omits_cursor_hide_show() {
-    let mut buf: Vec<u8> = Vec::new();
-    {
-        let mut screen = Screen::for_test(&mut buf, (80, 24));
-        // The caller is in control: enabling sync is trusted, not gated on
-        // detected capabilities.
-        screen.set_synchronized_output(true);
-        screen.set_str((0, 0), "Hi", crate::style::Style::default());
-        screen.render().unwrap();
-        screen.flush().unwrap();
+    // DEC 2026, or the shorter DCS form where the terminal takes it.
+    for (dcs, begin, end) in [
+        (
+            false,
+            SetMode(Mode::SYNCHRONIZED_OUTPUT).to_string(),
+            ResetMode(Mode::SYNCHRONIZED_OUTPUT).to_string(),
+        ),
+        (true, BeginSync.to_string(), EndSync.to_string()),
+    ] {
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut screen = Screen::for_test(&mut buf, (80, 24));
+            // The caller is in control: enabling sync is trusted, not gated on
+            // detected capabilities.
+            screen.set_synchronized_output(true);
+            if dcs {
+                let optimizations = screen.optimizations() | Optimizations::SYNC_DCS;
+                screen.set_optimizations(optimizations);
+            }
+            paint_long_frame(&mut screen);
+            screen.render().unwrap();
+            screen.flush().unwrap();
+        }
+        let out = s(&buf);
+        // The frame is wrapped in synchronized-output begin/end ...
+        assert!(out.contains(&begin), "missing BSU: {out:?}");
+        assert!(out.contains(&end), "missing ESU: {out:?}");
+        assert!(!dcs || !out.contains("2026"), "{out:?}");
+        // ... and the per-frame DECTCEM toggle is dropped, so the cursor's
+        // blink phase is never reset.
+        assert!(
+            !out.contains(&ResetMode(Mode::CURSOR_VISIBLE).to_string()),
+            "unexpected cursor hide: {out:?}"
+        );
+        assert!(
+            !out.contains(&SetMode(Mode::CURSOR_VISIBLE).to_string()),
+            "unexpected cursor show: {out:?}"
+        );
     }
-    let out = s(&buf);
-    // The frame is wrapped in synchronized-output begin/end (DEC 2026) ...
-    assert!(out.contains("\x1b[?2026h"), "missing BSU: {out:?}");
-    assert!(out.contains("\x1b[?2026l"), "missing ESU: {out:?}");
-    // ... and the per-frame DECTCEM toggle is dropped, so the cursor's blink
-    // phase is never reset.
-    assert!(
-        !out.contains("\x1b[?25l"),
-        "unexpected cursor hide: {out:?}"
-    );
-    assert!(
-        !out.contains("\x1b[?25h"),
-        "unexpected cursor show: {out:?}"
-    );
 }
 
 #[test]
@@ -825,7 +876,7 @@ fn non_sync_frame_brackets_visible_cursor() {
     {
         let mut screen = Screen::for_test(&mut buf, (80, 24));
         // Sync off: the visible cursor is bracketed so it doesn't dance.
-        screen.set_str((0, 0), "Hi", crate::style::Style::default());
+        paint_long_frame(&mut screen);
         screen.render().unwrap();
         screen.flush().unwrap();
     }
@@ -982,10 +1033,19 @@ fn insert_above_before_height_shrink_uses_rendered_geometry() {
     let mut screen = three_inline_rows();
     screen.resize_height(1);
     screen.insert_above("log").unwrap();
-    assert_eq!(s(screen.writer()), "\r\n\x1b[3A\x1b[Llog\x1b[K\r\n");
+    assert_sent!(
+        screen.writer(),
+        Cr,
+        Lf,
+        Cuu::new(3),
+        Il::ONE,
+        "log",
+        El::Right,
+        "\r\n"
+    );
     screen.writer_mut().clear();
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25l\n\x1b[J\x1b[A\x1b[?25h");
+    assert_sent!(screen.writer(), "\n", Ed::Below, Cuu::new(1));
 }
 
 #[test]
@@ -1036,7 +1096,8 @@ fn insert_above_keeps_pending_height_and_cells_until_render() {
 
                 // A second insertion must still use the displayed three rows.
                 screen.insert_above("next").unwrap();
-                assert_eq!(s(screen.writer()), "\r\x1b[2B\n\x1b[3A\x1b[Lnext\x1b[K\r\n");
+                let room = (Cr, Cud::new(2), Lf, Cuu::new(3), Il::ONE);
+                assert_sent!(screen.writer(), room, "next", El::Right, "\r\n");
                 display.replay(screen.writer());
                 assert_eq!(display.row(4), "log");
                 assert_eq!(display.row(5), "next");
@@ -1105,7 +1166,7 @@ fn insert_above_before_growth_from_rendered_zero_height_keeps_the_anchor() {
         screen.resize_height(2);
         screen.set_str((0, 0), "new", Style::default());
         screen.insert_above("log").unwrap();
-        assert_eq!(s(screen.writer()), "\r\n\x1b[Llog\x1b[K\r\n");
+        assert_sent!(screen.writer(), Cr, Lf, Il::ONE, "log", El::Right, "\r\n");
         display.replay(screen.writer());
         assert_eq!(display.row(5), "log");
         assert_eq!((display.x, display.y), (0, 6));
@@ -1132,7 +1193,7 @@ fn commit_rows_releases_displayed_rows_without_output() {
     assert_eq!(screen.cell(Position::ORIGIN).unwrap().content(), "c");
     screen.set_str((4, 0), "C", Style::default());
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25l\x1b[4CC\x1b[?25h");
+    assert_sent!(screen.writer(), Cuf::new(4), "C");
     assert_eq!(screen.diverge(), None);
 }
 
@@ -1141,7 +1202,7 @@ fn commit_rows_renders_pending_edits_first() {
     let mut screen = three_inline_rows();
     screen.set_str((4, 2), "!", Style::default());
     screen.commit_rows(1).unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25l\x1b[4C!\x1b[?25h");
+    assert_sent!(screen.writer(), Cuf::new(4), "!");
     assert_eq!(screen.cell((4, 1).into()).unwrap().content(), "!");
 }
 
@@ -1161,7 +1222,7 @@ fn commit_rows_rebases_cursors_and_repaint_starts_at_the_new_origin() {
     screen.clear_cursor_position();
     screen.invalidate();
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25l\r\x1b[m\x1b[Jcccc\x1b[?25h");
+    assert_sent!(screen.writer(), "\r", RESET, CloseLink, Ed::Below, "cccc");
 }
 
 #[test]
@@ -1179,14 +1240,15 @@ fn commit_rows_moves_off_released_rows() {
 fn commit_all_rows_starts_a_fresh_line_and_can_grow_again() {
     let mut screen = three_inline_rows();
     screen.commit_rows(u16::MAX).unwrap();
-    assert_eq!(screen.writer(), b"\r\n");
+    // The cursor rests on the first column of the last row already.
+    assert_eq!(screen.writer(), b"\n");
     assert_eq!(screen.size(), Size::new(10, 0));
     assert_eq!(screen.tracked_cursor(), Some(Position::ORIGIN));
     screen.writer_mut().clear();
     screen.resize_height(1);
     screen.set_str((0, 0), "NEW", Style::default());
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25lNEW\r\x1b[?25h");
+    assert_eq!(s(screen.writer()), "NEW\r");
 }
 
 #[test]
@@ -1223,7 +1285,8 @@ fn insert_above_after_cursor_move_into_pending_growth_keeps_displayed_rows() {
     screen.writer_mut().clear();
 
     screen.insert_above("log").unwrap();
-    assert_eq!(s(screen.writer()), "\r\x1b[2A\n\x1b[3A\x1b[Llog\x1b[K\r\n");
+    let room = (Cr, Cuu::new(2), Lf, Cuu::new(3), Il::ONE);
+    assert_sent!(screen.writer(), room, "log", El::Right, "\r\n");
     display.replay(screen.writer());
     assert_eq!(display.row(4), "log");
     assert_eq!(display.row(5), "aaaa");
@@ -1243,10 +1306,7 @@ fn insert_above_after_cursor_move_into_pending_growth_keeps_displayed_rows() {
 #[test]
 fn resize_height_from_initial_zero_geometry_claims_blank_rows() {
     for render_empty in [false, true] {
-        for (height, expected) in [
-            (1, b"\x1b[?25l\r\x1b[?25h".as_slice()),
-            (3, b"\x1b[?25l\r\n\n\x1b[?25h".as_slice()),
-        ] {
+        for (height, expected) in [(1, b"\r".as_slice()), (3, b"\r\n\n".as_slice())] {
             let mut screen = Screen::new(Vec::new(), (0, 0));
             let mut display = InlineDisplay::new();
             if render_empty {
@@ -1272,7 +1332,7 @@ fn resize_height_from_initial_zero_geometry_claims_blank_rows() {
 
             screen.resize_height(height + 2);
             screen.render().unwrap();
-            assert_eq!(screen.writer(), b"\x1b[?25l\n\n\x1b[?25h");
+            assert_eq!(screen.writer(), b"\n\n");
             display.replay(screen.writer());
             assert_eq!((display.x, display.y), (0, 4 + usize::from(height + 1)));
         }
@@ -1291,7 +1351,7 @@ fn resize_height_canceled_before_initial_frame_is_a_no_op() {
 
     screen.resize_height(3);
     screen.render().unwrap();
-    assert_eq!(screen.writer(), b"\x1b[?25l\r\n\n\x1b[?25h");
+    assert_eq!(screen.writer(), b"\r\n\n");
 }
 
 #[test]
@@ -1304,7 +1364,10 @@ fn resize_height_from_empty_fullscreen_keeps_absolute_geometry() {
 
         screen.resize_height(3);
         screen.render().unwrap();
-        assert_eq!(screen.writer(), b"\x1b[?25l\x1b[?25h");
+        // The first frame with cells clears what the terminal held there.
+        let clear = (RESET, Cup::new(0, 0), Ed::Below);
+        let cleared = to_vec(&(width > 0).then_some(clear));
+        assert_eq!(*screen.writer(), cleared);
         assert_eq!(
             screen.last_size().map(|s| (s.width, s.height)),
             Some((width, 3))
@@ -1339,7 +1402,7 @@ fn commit_rows_handles_zero_width_and_repeated_commits() {
     screen.resize_height(2);
     screen.set_str((0, 1), "dddd", Style::default());
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25l\ndddd\r\x1b[?25h");
+    assert_eq!(s(screen.writer()), "\ndddd\r");
 }
 
 #[derive(Default)]
@@ -1487,10 +1550,7 @@ fn commit_rows_partial_write_retry_does_not_replay_line_feeds() {
     screen.flush().unwrap();
     screen.set_str((4, 0), "!", Style::default());
     screen.render().unwrap();
-    assert_eq!(
-        s(&screen.writer().bytes),
-        "\n\n\x1b[?25l\x1b[4C!\r\x1b[?25h"
-    );
+    assert_sent!(&screen.writer().bytes, "\n\n", Cuf::new(4), "!\r");
     assert_eq!(screen.tracked_cursor(), Some(Position::ORIGIN));
     assert_eq!(screen.diverge(), None);
 }
@@ -1502,7 +1562,10 @@ fn commit_rows_output_failures_preserve_the_logical_release() {
         for (y, row) in ["AAAA", "BBBB", "CCCC"].into_iter().enumerate() {
             screen.set_str((0, y as u16), row, Style::default());
         }
+        // Away from the last row, so the release writes more than a byte.
+        screen.set_cursor_position((2, 0));
         screen.render().unwrap();
+        screen.clear_cursor_position();
         screen.writer_mut().bytes.clear();
         if failure == "render" {
             screen.set_str((0, 0), "X", Style::default());
@@ -1564,11 +1627,11 @@ fn commit_rows_final_flush_failure_keeps_retained_rows_editable() {
 #[test]
 fn resize_height_preserves_retained_rows() {
     for (height, new_text, expected) in [
-        (4, Some("dddd"), "\x1b[?25l\ndddd\r\x1b[?25h"),
-        (5, None, "\x1b[?25l\n\n\x1b[?25h"),
-        (3, None, ""),
-        (2, None, "\x1b[?25l\x1b[J\x1b[A\x1b[?25h"),
-        (0, None, "\x1b[?25l\x1b[2A\x1b[J\x1b[?25h"),
+        (4, Some("dddd"), seq!["\ndddd\r"]),
+        (5, None, seq!["\n\n"]),
+        (3, None, seq![""]),
+        (2, None, seq![Ed::Below, Cuu::new(1)]),
+        (0, None, seq![Cuu::new(2), Ed::Below]),
     ] {
         let mut screen = three_inline_rows();
         screen.resize_height(height);
@@ -1576,7 +1639,7 @@ fn resize_height_preserves_retained_rows() {
             screen.set_str((0, height - 1), text, Style::default());
         }
         screen.render().unwrap();
-        assert_eq!(s(screen.writer()), expected, "height={height}");
+        assert_eq!(screen.writer(), &expected, "height={height}");
         assert_eq!(screen.diverge(), None);
         screen.writer_mut().clear();
         screen.render().unwrap();
@@ -1610,14 +1673,14 @@ fn resize_height_shrink_keeps_the_next_diff_and_zero_can_grow() {
     screen.writer_mut().clear();
     screen.set_str((4, 1), "B", Style::default());
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25l\x1b[4CB\x1b[?25h");
+    assert_sent!(screen.writer(), Cuf::new(4), "B");
     screen.resize_height(0);
     screen.render().unwrap();
     screen.writer_mut().clear();
     screen.resize_height(1);
     screen.set_str((0, 0), "z", Style::default());
     screen.render().unwrap();
-    assert_eq!(s(screen.writer()), "\x1b[?25lz\r\x1b[?25h");
+    assert_eq!(s(screen.writer()), "z\r");
 }
 
 #[test]
@@ -1637,6 +1700,19 @@ fn ambiguous_width_changes_invalidate_only_when_the_policy_changes() {
     screen.set_ambiguous_wide(true);
     screen.render().unwrap();
     assert!(screen.writer().is_empty());
+}
+
+/// What inserts `content` above a band two rows tall with the cursor at its
+/// origin, as `rows` rows, the last of them erased after it or not.
+fn inserted(rows: u16, content: &str, erase: bool) -> Vec<u8> {
+    let room = (
+        Cr,
+        Cud::ONE,
+        Lf.times(rows),
+        Cuu::new(rows + 1),
+        Il::new(rows),
+    );
+    seq![room, content, erase.then_some(El::Right), "\r\n"]
 }
 
 #[test]
@@ -1681,29 +1757,15 @@ fn insert_above_counts_wrapped_rows_and_protects_the_right_edge() {
         let mut screen = Screen::new(Vec::new(), (width, 2)).with_eaw_wide(wide);
         screen.set_grapheme_clusters(grapheme);
         screen.insert_above(content).unwrap();
-        let mut expected = format!("\r\x1b[B{}\x1b[{}A", "\n".repeat(rows), rows + 1);
-        if rows == 1 {
-            expected.push_str("\x1b[L");
-        } else {
-            expected.push_str(&format!("\x1b[{rows}L"));
-        }
-        expected.push_str(content);
-        if erase {
-            expected.push_str("\x1b[K");
-        }
-        expected.push_str("\r\n");
         assert_eq!(
-            s(screen.writer()),
-            expected,
+            screen.writer().escape_ascii().to_string(),
+            inserted(rows, content, erase).escape_ascii().to_string(),
             "width={width}, wide={wide}, grapheme={grapheme}, content={content:?}"
         );
     }
     let mut screen = Screen::new(Vec::new(), (80, 2));
     screen.insert_above(&utf8_styled).unwrap();
-    assert_eq!(
-        s(screen.writer()),
-        format!("\r\x1b[B\n\x1b[2A\x1b[L{styled}\x1b[K\r\n")
-    );
+    assert_eq!(*screen.writer(), inserted(1, &styled, true));
 }
 
 #[test]
@@ -1711,8 +1773,8 @@ fn insert_above_normalizes_utf8_csi_at_the_right_edge() {
     let mut screen = Screen::new(Vec::new(), (10, 2));
     screen.insert_above("\u{9b}1mxxxxxxxxxx\u{9b}m").unwrap();
     assert_eq!(
-        s(screen.writer()),
-        "\r\x1b[B\n\x1b[2A\x1b[L\x1b[1mxxxxxxxxxx\x1b[m\r\n"
+        *screen.writer(),
+        inserted(1, "\x1b[1mxxxxxxxxxx\x1b[m", false)
     );
 }
 
@@ -1731,9 +1793,10 @@ fn insert_above_normalizes_string_framing_and_preserves_payloads() {
                 let input = format!("{head}{payload}{end}xxxxxxxxxx");
                 let mut screen = Screen::new(Vec::new(), (10, 2));
                 screen.insert_above(&input).unwrap();
+                let sent = format!("{seven_bit}{payload}\x1b\\xxxxxxxxxx");
                 assert_eq!(
-                    s(screen.writer()),
-                    format!("\r\x1b[B\n\x1b[2A\x1b[L{seven_bit}{payload}\x1b\\xxxxxxxxxx\r\n"),
+                    *screen.writer(),
+                    inserted(1, &sent, false),
                     "input={input:?}"
                 );
             }
@@ -1741,10 +1804,8 @@ fn insert_above_normalizes_string_framing_and_preserves_payloads() {
     }
     let mut screen = Screen::new(Vec::new(), (10, 2));
     screen.insert_above("\u{9d}0;Ü✅\x07xxxxxxxxxx").unwrap();
-    assert_eq!(
-        s(screen.writer()),
-        "\r\x1b[B\n\x1b[2A\x1b[L\x1b]0;Ü✅\x07xxxxxxxxxx\r\n"
-    );
+    let sent = "\x1b]0;Ü✅\x07xxxxxxxxxx";
+    assert_eq!(*screen.writer(), inserted(1, sent, false));
 }
 
 #[test]
@@ -1771,14 +1832,11 @@ fn insert_above_preserves_utf8_and_incomplete_sequences() {
     ] {
         let mut screen = Screen::new(Vec::new(), (10, 2));
         screen.insert_above(input).unwrap();
-        let expected = format!(
-            "\r\x1b[B{}\x1b[{}A{}{emitted}{}\r\n",
-            "\n".repeat(rows),
-            rows + 1,
-            if rows == 1 { "\x1b[L" } else { "\x1b[2L" },
-            if erase { "\x1b[K" } else { "" },
+        assert_eq!(
+            *screen.writer(),
+            inserted(rows, emitted, erase),
+            "input={input:?}"
         );
-        assert_eq!(s(screen.writer()), expected, "input={input:?}");
     }
 }
 
@@ -1788,11 +1846,12 @@ fn insert_above_normalizes_each_standalone_encoded_control() {
         let input = char::from(control).to_string();
         let mut screen = Screen::new(Vec::new(), (10, 2));
         screen.insert_above(&input).unwrap();
-        let expected = format!(
-            "\r\x1b[B\n\x1b[2A\x1b[L\x1b{}\x1b[K\r\n",
-            char::from(control - 0x40)
+        let sent = format!("\x1b{}", char::from(control - 0x40));
+        assert_eq!(
+            *screen.writer(),
+            inserted(1, &sent, true),
+            "control={control:02x}"
         );
-        assert_eq!(s(screen.writer()), expected, "control={control:02x}");
     }
 }
 
@@ -1803,10 +1862,7 @@ fn insert_above_tabs_follow_session_stops_with_cursor_tabs_disabled_or_enabled()
         let options = screen.optimizations().with_tabs(tabs);
         screen.set_optimizations(options);
         screen.insert_above("a\t123456789").unwrap();
-        assert_eq!(
-            s(screen.writer()),
-            "\r\x1b[B\n\n\x1b[3A\x1b[2La\t123456789\x1b[K\r\n"
-        );
+        assert_eq!(*screen.writer(), inserted(2, "a\t123456789", true));
     }
 }
 
@@ -1814,10 +1870,8 @@ fn insert_above_tabs_follow_session_stops_with_cursor_tabs_disabled_or_enabled()
 fn insert_above_preserves_empty_lines() {
     let mut screen = Screen::new(Vec::new(), (10, 2));
     screen.insert_above("a\n").unwrap();
-    assert_eq!(
-        s(screen.writer()),
-        "\r\x1b[B\n\n\x1b[3A\x1b[2La\x1b[K\r\n\x1b[K\r\n"
-    );
+    let lines = to_vec(&("a", El::Right, "\r\n"));
+    assert_eq!(*screen.writer(), inserted(2, &s(&lines), true));
 }
 
 #[test]
@@ -2399,9 +2453,17 @@ fn pending_wrap_at_bottom_right_never_scrolls_the_viewport() {
     }
     let mut vt = vt100::Parser::new(3, 5, 0);
     vt.process(&buf);
-    assert_eq!(vt.screen().contents(), "    X\n    X\n    X");
+    // A glyph after a pending wrap goes on to the next row, which the
+    // emulator joins to this one in `contents`.
+    let rows: Vec<_> = vt.screen().rows(0, 5).collect();
+    assert_eq!(rows, ["    X", "    X", "    X"]);
     assert!(
-        !s(&buf).contains("\x1b[?7"),
+        ![
+            SetMode(Mode::AUTO_WRAP).to_string(),
+            ResetMode(Mode::AUTO_WRAP).to_string()
+        ]
+        .iter()
+        .any(|mode| s(&buf).contains(mode)),
         "leave the caller's wrap mode alone"
     );
 }
@@ -2514,7 +2576,10 @@ fn fullscreen_toggle_repaints_and_leaves_modes_to_the_caller() {
     let out = s(&buf);
     // Going fullscreen discards the tracked contents, so the frame is a full
     // repaint from the home position...
-    assert!(out.contains("\x1b[H\x1b[2J"), "missing HOME+ED: {out:?}");
+    assert!(
+        out.contains(&s(&seq![Cup::new(0, 0), Ed::Below])),
+        "missing HOME+ED: {out:?}"
+    );
     // ...but the buffer switch itself is a terminal mode the caller owns.
     assert!(
         !out.contains("\x1b[?1049"),
@@ -2633,10 +2698,9 @@ fn alt_screen_insert_line_in_middle_renders_both_frames() {
         screen.render().unwrap();
         screen.flush().unwrap();
     }
-    let out = s(&buf);
     // From row 3, RI + CR + EL blanks row 2. LF moves DEF to row 3,
     // then CR + LF moves GHI to row 4.
-    assert_eq!(out, "\x1b[?25l\x1bM\r\x1b[K\nDEF\r\nGHI\x1b[?25h");
+    assert_sent!(buf, Ri, "\r", El::Right, "\nDEF\r\nGHI");
 }
 
 #[test]
@@ -2843,7 +2907,7 @@ fn inline_render_resets_pen_before_every_newline() {
     );
     for (i, _) in out.match_indices('\n') {
         assert!(
-            out[..i].ends_with("\u{1b}[m"),
+            out[..i].trim_end_matches('\r').ends_with("\u{1b}[m"),
             "newline at byte {i} is not preceded by a pen reset: {out:?}"
         );
     }
@@ -2949,8 +3013,15 @@ fn scroll_detection_keeps_the_tree_outside_the_scroll_region() {
     // three rows starting below the tree, and repair the four right panes
     // with horizontal edits, leaving every tree cell untouched.
     let out = two_pane_second_frame(true, false);
-    assert!(out.contains("\x1b[5H\x1b[3M"), "{out:?}");
-    assert_eq!(out.matches("\x1b[15@").count(), 4, "{out:?}");
+    assert!(
+        out.contains(&s(&seq![Cup::new(4, 0), Dl::new(3)])),
+        "{out:?}"
+    );
+    assert_eq!(
+        out.matches(&Ich::new(15).unwrap().to_string()).count(),
+        4,
+        "{out:?}"
+    );
     assert!(!out.contains("tree-"), "{out:?}");
     // A frame presented at once may carry the tree along with the panes
     // and redraw its few cells, which costs less than shifting each pane.
@@ -3075,7 +3146,11 @@ fn a_plain_scroll_scrolls_with_or_without_sync_output() {
     // scroll opens. Without scrolling, each row shifts sideways instead.
     let opened = 3 * 40 + 32;
     let shifted = pane_scroll_frame("", false, false, 3);
-    assert_eq!(shifted.matches("\x1b[15@").count(), 12, "{shifted:?}");
+    assert_eq!(
+        shifted.matches(&Ich::new(15).unwrap().to_string()).count(),
+        12,
+        "{shifted:?}"
+    );
     assert!(shifted.len() > opened, "{shifted:?}");
     for shift in [3, -3] {
         for sync in [false, true] {
@@ -3179,7 +3254,10 @@ fn styled_thumb_is_left_alone_without_sync_output() {
         !out.contains('\u{2588}'),
         "an unmoved thumb must not be repainted: {out:?}"
     );
-    assert!(out.contains("\x1b[3M"), "the rows below scroll: {out:?}");
+    assert!(
+        out.contains(&Dl::new(3).unwrap().to_string()),
+        "the rows below scroll: {out:?}"
+    );
 }
 
 #[test]
@@ -3208,9 +3286,11 @@ fn turning_sync_output_off_between_frames_stops_repaired_scrolls() {
 }
 
 #[test]
-fn scroll_detection_stays_off_inline() {
-    // Detection is fullscreen-only. Inline, the rows above belong to the
-    // user's real scrollback, and a physical scroll would move it.
+fn inline_frames_scroll_by_lines_and_keep_the_rows_around() {
+    // Inline, the rows above the band are the user's scrollback. Lines
+    // deleted and inserted inside the band move the band's rows alone, and
+    // the insert puts back what the delete moved below it; a scroll of a
+    // region or the whole screen would move the rows above.
     const W: u16 = 40;
     const H: u16 = 12;
     let paint = |screen: &mut Screen<Vec<u8>>, offset: usize| {
@@ -3234,32 +3314,53 @@ fn scroll_detection_stays_off_inline() {
     screen.set_scroll_optimize(true);
     screen.set_synchronized_output(true);
 
+    // Three rows of the shell above the band, and one more row below it
+    // that something else writes on.
+    let mut vt = vt100::Parser::new(H + 4, W, 0);
+    vt.process(b"shell 1\r\nshell 2\r\nshell 3\r\n");
     paint(&mut screen, 0);
     screen.render().unwrap();
     screen.flush().unwrap();
-    let mut vt = vt100::Parser::new(H, W, 0);
     vt.process(screen.writer());
+    vt.process(&seq![Decsc, Cup::new(15, 0), "below", Decrc]);
     screen.writer_mut().clear();
 
     paint(&mut screen, 3);
     screen.render().unwrap();
     screen.flush().unwrap();
     let out = s(screen.writer());
+    let finals = csi_finals(&out);
+    assert!(finals.contains(&'M') && finals.contains(&'L'), "{out:?}");
     assert!(
-        !scrolled(&out),
-        "inline frames must not scroll even when synchronized: {out:?}"
+        !finals.iter().any(|f| "STr".contains(*f)) && !out.contains(&Ri.to_string()),
+        "{out:?}"
     );
     vt.process(out.as_bytes());
+    for (y, shell) in ["shell 1", "shell 2", "shell 3"].into_iter().enumerate() {
+        assert_eq!(
+            vt.screen().contents_between(y as u16, 0, y as u16, W),
+            shell
+        );
+    }
+    assert_eq!(vt.screen().contents_between(H + 3, 0, H + 3, W), "below");
     for y in 0..H {
         let want: String = (0..W)
             .map(|x| screen.cell((x, y).into()).unwrap().content().to_owned())
             .collect();
         assert_eq!(
-            vt.screen().contents_between(y, 0, y, W),
+            vt.screen().contents_between(y + 3, 0, y + 3, W),
             want,
             "row {y}: {out:?}"
         );
     }
+}
+
+/// The final bytes of the CSI sequences in `out`.
+fn csi_finals(out: &str) -> Vec<char> {
+    out.split("\x1b[")
+        .skip(1)
+        .filter_map(|seq| seq.chars().find(|c| ('@'..='~').contains(c)))
+        .collect()
 }
 
 #[test]
@@ -3758,7 +3859,10 @@ fn walking_past_an_uncertain_cluster_writes_only_the_cluster() {
             );
             assert_eq!(vt.screen().cursor_position(), (row, col), "{case}");
             assert_eq!(screen.tracked_cursor(), None, "{case}");
-            assert!(!out.contains('\t') && !out.contains("\x1b[31m"), "{case}");
+            assert!(
+                !out.contains('\t') && !out.contains(&Style::new().fg(Color::Red).to_string()),
+                "{case}"
+            );
         }
     }
 }
@@ -3963,7 +4067,7 @@ fn low_memory_inline_output_keeps_scrollback_and_clears_stale_tails() {
     s.put_str(0, 2, "bottom", Pen::DEFAULT);
     s.render().unwrap();
     vt.process(s.writer());
-    assert!(!s.writer().windows(4).any(|w| w == b"\x1b[2J"));
+    assert!(!holds(s.writer(), &seq![Cup::new(0, 0), Ed::Below]));
     s.writer_mut().clear();
     s.put_str(0, 0, "x    ", Pen::DEFAULT);
     s.set_cursor_position((2, 1));

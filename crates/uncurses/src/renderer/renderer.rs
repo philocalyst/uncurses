@@ -3,10 +3,14 @@
 
 use super::atlas::{Atlas, AtlasId};
 use super::canvas::{Canvas, Plane};
-use super::plan::Scrolls;
-use super::term::{Addressing, Caps, Cursor, Out, Term};
+use super::plan::{Goal, Scrolls};
+use super::term::moves::Stops;
+use super::term::{Addressing, Caps, Cursor, LinkState, Out, Term};
 use super::{Glyph, Optimizations, Pen, RowDamage};
-use crate::ansi::mode::Mode;
+use crate::ansi::cursor::{Decrc, Decsc};
+use crate::ansi::emit::{Encoded, Sink};
+use crate::ansi::mode::{BeginSync, EndSync, Mode, ResetMode, SetMode};
+use crate::ansi::sequence::Control;
 use crate::color::Profile;
 use crate::layout::{Position, Size};
 use crate::text::WidthPolicy;
@@ -82,6 +86,35 @@ impl Drawn {
     }
 }
 
+/// How a frame reaches the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presentation {
+    /// As its bytes arrive.
+    Immediate,
+    /// At once, inside the synchronized-output markers the frame writes.
+    Synchronized,
+    /// At once, inside an update the caller brackets, which the frame
+    /// leaves alone.
+    External,
+}
+
+/// What finds a band again once the frame leaves fullscreen.
+#[derive(Clone, Copy, Debug)]
+struct Parked {
+    addressing: Addressing,
+    cursor: Option<Cursor>,
+    last: Option<Size>,
+}
+
+impl Parked {
+    /// A band not drawn yet, from the row the cursor is on.
+    const NEW: Self = Self {
+        addressing: Addressing::Band { reached: 1 },
+        cursor: None,
+        last: None,
+    };
+}
+
 /// Settings that change how frames are written, none of which emit
 /// anything by themselves.
 #[derive(Clone, Copy, Debug)]
@@ -100,16 +133,101 @@ struct Options {
 pub(crate) struct Scratch {
     /// Reusable space for scheduling independent writes.
     pub(super) batch: super::plan::routes::Batch,
-    /// Shown rows by hash, sorted.
-    pub shown_rows: Vec<(u64, u16)>,
-    /// Votes per scroll distance.
-    pub votes: Vec<u32>,
-    /// Shown and painted hashes, populated for changed rows only.
-    pub hashes: Vec<(u64, u64)>,
-    /// Whether this frame hashed its changed rows, listed in `shown_rows`.
-    pub hashed: bool,
-    /// The bytes repainting each row would take, once computed this frame.
-    pub repaint: Vec<u32>,
+    /// The distances a row or a pane may have moved, by how many cells or
+    /// rows vote for each.
+    pub votes: super::plan::votes::Votes,
+    /// Which columns changed on some row, for finding panes, 64 to a word.
+    pub columns: Vec<u64>,
+    /// What this frame has worked out about its rows.
+    pub facts: super::plan::rows::Facts,
+    /// What is left to draw of the row being drawn.
+    pub look: super::plan::look::Look,
+    /// What each row holds for restyling.
+    pub restyled: Vec<super::plan::restyle::Looks>,
+    /// The sideways slides that line up each changed row.
+    pub slides: Vec<super::plan::slide::RowSlides>,
+    /// What the slide being weighed saves on each row, if it may move.
+    pub slide_gains: Vec<Option<isize>>,
+    /// And of those priced before the rest, with their rows.
+    pub slide_priced: Vec<(usize, Option<isize>)>,
+    /// Each stretch of a frame's changes.
+    pub changes: Vec<super::plan::tabs::Change>,
+    /// The tab stops the last frame weighed.
+    pub weighed: Option<super::plan::tabs::Weighed>,
+    /// Room for writing a frame's line drawing in DEC Special Graphics.
+    pub shifts: super::graphics::Shifts,
+    /// This frame moved rows that it then repairs, which only a frame
+    /// presented at once hides.
+    pub repaired: bool,
+}
+
+/// The canvas's pens as the color profile draws them, laid out as the
+/// canvas is, kept only once some pen needs converting: most negotiated
+/// palettes never do.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Projection {
+    /// Every cell's pen reduced, or none.
+    pub pens: Vec<Pen>,
+    /// The canvas changed size since, so every pen is reduced again before
+    /// any is read.
+    stale: bool,
+}
+
+impl Projection {
+    /// Note that the canvas changed size.
+    fn reshape(&mut self) {
+        self.stale = !self.pens.is_empty();
+        self.pens.clear();
+    }
+
+    /// Drop the top `count` rows of `width` cells, as a band releases them.
+    fn release_rows(&mut self, count: u16, width: u16) {
+        let cells = usize::from(count) * usize::from(width);
+        self.pens.drain(..cells.min(self.pens.len()));
+    }
+
+    /// The pens of `next` as `profile` draws them, given that only the
+    /// cells `damage` names changed since the last call: `next` itself
+    /// while every pen draws as it is.
+    pub(crate) fn of<'a>(
+        &'a mut self,
+        next: &'a [Pen],
+        damage: impl Iterator<Item = std::ops::Range<usize>>,
+        profile: Profile,
+    ) -> &'a [Pen] {
+        if profile == Profile::TrueColor {
+            return next;
+        }
+        let mut cached = (Pen::DEFAULT, Pen::DEFAULT);
+        let mut reduce = |pen: Pen| {
+            if cached.0 != pen {
+                cached = (pen, pen.reduced(profile));
+            }
+            cached.1
+        };
+        if std::mem::take(&mut self.stale) {
+            self.pens.extend(next.iter().map(|&pen| reduce(pen)));
+        } else {
+            for cells in damage {
+                for i in cells {
+                    let pen = reduce(next[i]);
+                    if pen != next[i] && self.pens.is_empty() {
+                        // The first pen that converts: every cell holds
+                        // its pen as drawn from here on.
+                        self.pens.extend(next.iter().map(|&pen| reduce(pen)));
+                    }
+                    if let Some(p) = self.pens.get_mut(i) {
+                        *p = pen;
+                    }
+                }
+            }
+        }
+        if self.pens.is_empty() {
+            next
+        } else {
+            &self.pens
+        }
+    }
 }
 
 /// Brings a terminal to what a [`Canvas`] shows, writing the fewest bytes
@@ -134,11 +252,10 @@ pub struct Renderer {
     /// Where a walk past an uncertain cluster left the cursor, whose column
     /// only the terminal can name.
     walked: Option<Position>,
-    /// A band's cursor and reach, kept while the frame is fullscreen.
-    parked: Option<(Cursor, u16)>,
-    /// Pens as the color profile draws them, kept only once some pen
-    /// needs converting.
-    pub(crate) projected: Vec<Pen>,
+    /// The band left for fullscreen, until the width changes.
+    parked: Option<Parked>,
+    /// Pens as the color profile draws them.
+    pub(crate) projection: Projection,
     pub(crate) scratch: Scratch,
     level: fearless_simd::Level,
 }
@@ -174,7 +291,7 @@ impl Renderer {
             resting: None,
             walked: None,
             parked: None,
-            projected: Vec::new(),
+            projection: Projection::default(),
             scratch: Scratch::default(),
             level: fearless_simd::Level::new(),
         }
@@ -192,60 +309,80 @@ impl Renderer {
         D: Plane<RowDamage>,
     {
         let was = self.adopt(canvas);
-        let resized = was.is_some_and(|was| was.size != canvas.size());
+        // Since the last frame went out: a cursor move may have taken the
+        // new size first.
+        let resized = was.is_some_and(|was| was.size != canvas.size())
+            || self.last.is_some_and(|last| last != canvas.size());
         let resting = self.resting.map(|pos| clamp(pos, canvas.size()));
         let moving = resting.is_some_and(|pos| self.cursor_due(pos));
         if self.known == Known::Exact && !canvas.damaged() && !moving && !resized {
             return;
         }
-        let frame = Bracket::open(out, self.options.sync, self.options.cursor_visible);
-        let body = out.len();
-        let mut o = Out {
-            bytes: out,
-            pens: &canvas.atlas.pens,
-            clusters: &canvas.atlas.clusters,
-        };
+        let returns = !resized && resting.is_some_and(|pos| self.can_return_to(pos));
+        let frame = Frame::open(out, self.veil());
+        self.scratch.repaired = false;
+        let mut o = Out::new(out, &canvas.atlas);
         // A band that gave up rows blanks them and whatever lies below.
         if self.term.band()
             && self.known != Known::Nothing
-            && was.is_some_and(|was| was.size.height > canvas.height())
+            && was.is_some_and(|was| was.size.height > canvas.height)
         {
-            self.term.erase_below(&mut o, canvas.height(), Pen::DEFAULT);
+            self.term.erase_below(&mut o, canvas.height, Pen::DEFAULT);
         }
-        let cleared = self.settle(&mut o, canvas.width(), canvas.height());
+        let cleared = self.settle(&mut o, canvas.width, canvas.height);
         if self.known != Known::Exact {
-            canvas.damage_all();
+            canvas.damage.fill(RowDamage::whole(canvas.width));
         }
-        self.known = Known::Exact;
-        match self.options.history {
-            History::Retained => self.encode_retained(canvas, out, cleared),
-            History::Damage => self.encode_damage(canvas, out, cleared),
+        // A frame with no cells settles nothing: the first with cells
+        // clears what the terminal held there.
+        if canvas.width > 0 && canvas.height > 0 || self.term.addressing == Addressing::Shared {
+            self.known = Known::Exact;
         }
-        let mut o = Out {
-            bytes: out,
-            pens: &canvas.atlas.pens,
-            clusters: &canvas.atlas.clusters,
+        let goal = Goal::Rest {
+            cell: resting.map(|pos| (pos.x, pos.y)),
+            pen: self.options.reset.then_some(Pen::DEFAULT),
+            most: if returns {
+                (Decsc, Decrc).encoded_len()
+            } else {
+                usize::MAX
+            },
         };
+        let (planes, damage) = (canvas.planes.view(), &mut canvas.damage[..]);
+        match self.options.history {
+            History::Retained => self.encode_retained(planes, damage, o.lend(), cleared, goal),
+            History::Damage => self.encode_damage(planes, damage, &mut o, cleared),
+        }
         // A band holds every row it manages, and rests on its last after
         // changing size.
         if self.term.band()
-            && canvas.height() > 0
-            && (resized || self.last.is_none() || !self.term.holds(canvas.height() - 1))
+            && canvas.height > 0
+            && (resized || self.last.is_none() || !self.term.holds(canvas.height - 1))
         {
-            self.term.move_to(&mut o, 0, canvas.height() - 1, false);
+            self.term.move_to(&mut o, 0, canvas.height - 1, false);
         }
+        let painted = o.bytes.len();
+        let returns = returns && self.term.link == LinkState::Closed;
         if let Some(pos) = resting {
-            self.rest_at(&canvas.atlas, out, pos.x, pos.y, Approach::Retrace);
+            self.rest_at(&mut o, pos, Approach::Retrace);
         }
-        if self.options.reset && out.len() != body {
-            let mut o = Out {
-                bytes: out,
-                pens: &canvas.atlas.pens,
-                clusters: &canvas.atlas.clusters,
-            };
+        if self.options.reset && o.bytes.len() != frame.body {
             self.term.set_pen(&mut o, Pen::DEFAULT);
         }
-        if frame.close(out, body, resized) {
+        // The frame left the cursor and pen as it found them, so saving them
+        // first and restoring them last may be shorter than the way back.
+        if returns
+            && out.len() - painted > (Decsc, Decrc).encoded_len()
+            && resting.is_some_and(|pos| self.can_return_to(pos))
+        {
+            out.truncate(painted);
+            out.emit(Decrc);
+            out.splice(frame.body..frame.body, Decsc::BYTES.iter().copied());
+        }
+        if self.term.caps.has(Optimizations::GRAPHICS) {
+            let Scratch { shifts, .. } = &mut self.scratch;
+            super::graphics::shift(out, frame.body, shifts, &mut self.term.graphics);
+        }
+        if frame.close(out, self.scratch.repaired) || resized {
             self.last = Some(canvas.size());
         }
     }
@@ -261,6 +398,13 @@ impl Renderer {
             return was;
         }
         let retained = self.options.history == History::Retained;
+        if was.is_none_or(|was| was.size != now.size) {
+            self.projection.reshape();
+        }
+        if was.is_some_and(|was| was.size.width != now.size.width) {
+            // The terminal may have wrapped the band's rows again.
+            self.parked = None;
+        }
         match was {
             Some(was) if was.size.width == now.size.width => {
                 self.term.reshape(now.size.width, now.size.height, retained)
@@ -293,7 +437,7 @@ impl Renderer {
             return false;
         }
         if self.term.addressing == Addressing::Shared || width == 0 || height == 0 {
-            self.term.forget_shown();
+            self.term.shown.forget();
             return false;
         }
         self.term.erase_all(o);
@@ -302,7 +446,7 @@ impl Renderer {
 
     fn doubt(&mut self) {
         self.known = self.known.max(Known::Doubtful);
-        self.term.forget_shown();
+        self.term.shown.forget();
     }
 
     // --- The cursor ------------------------------------------------------
@@ -318,8 +462,13 @@ impl Renderer {
         y: u16,
     ) {
         if x < canvas.width && y < canvas.height {
+            self.adopt(canvas);
             let approach = self.approach(canvas, Approach::Retrace);
-            self.rest_at(&canvas.atlas, out, x, y, approach);
+            self.rest_at(
+                &mut Out::new(out, &canvas.atlas),
+                Position::new(x, y),
+                approach,
+            );
         }
     }
 
@@ -340,8 +489,10 @@ impl Renderer {
                 .y
                 .saturating_add(target.x / size.width)
                 .min(size.height - 1);
+            self.adopt(canvas);
             let approach = self.approach(canvas, Approach::Walk);
-            self.rest_at(&canvas.atlas, out, target.x % size.width, y, approach);
+            let target = Position::new(target.x % size.width, y);
+            self.rest_at(&mut Out::new(out, &canvas.atlas), target, approach);
         }
     }
 
@@ -354,32 +505,39 @@ impl Renderer {
         if current { wanted } else { Approach::Move }
     }
 
-    /// Leave the cursor at `(x, y)` as `approach` allows.
-    fn rest_at(&mut self, atlas: &Atlas, out: &mut Vec<u8>, x: u16, y: u16, approach: Approach) {
-        let mut o = Out {
-            bytes: out,
-            pens: &atlas.pens,
-            clusters: &atlas.clusters,
-        };
-        self.walked = None;
-        let walk = match approach {
-            Approach::Move => None,
-            Approach::Walk | Approach::Retrace => self.term.uncertain_before(&atlas.clusters, x, y),
-        };
+    /// Leave the cursor at `pos` as `approach` allows.
+    fn rest_at(&mut self, o: &mut Out<'_>, pos: Position, approach: Approach) {
+        let Position { x, y } = pos;
+        // Realigned, every cell keeps its column, so none is walked to.
+        let walk = (approach != Approach::Move && self.flows())
+            .then(|| self.term.uncertain_before(o.clusters, x, y))
+            .flatten();
+        self.walked = walk.map(|_| pos);
         if let Some(from) = walk {
-            self.term.walk(&mut o, from, x, y);
-            self.walked = Some(Position::new(x, y));
+            self.term.walk(o, from, x, y);
         } else if approach == Approach::Retrace {
-            self.term.place(&mut o, x, y);
+            self.term.place(o, x, y);
         } else {
-            self.term.move_to(&mut o, x, y, false);
+            self.term.move_to(o, x, y, false);
         }
+    }
+
+    /// Whether the cursor is at `pos` with the default pen, which every
+    /// terminal granted [`Optimizations::SC_RC`] saves and restores whole.
+    /// Only a screen of the renderer's own has a saved cursor to use: beside
+    /// a band or on a shared screen it belongs to whoever else writes there.
+    fn can_return_to(&self, pos: Position) -> bool {
+        self.term.caps.has(Optimizations::SC_RC)
+            && self.term.addressing == Addressing::Screen
+            && self.term.cursor == Some((pos.x, pos.y).into())
+            && self.term.pen == Some(Pen::DEFAULT)
+            && self.term.link == LinkState::Closed
     }
 
     /// Whether the cursor is somewhere other than `pos`, as far as known.
     fn cursor_due(&self, pos: Position) -> bool {
         self.tracked_cursor() != Some(pos)
-            && !(self.walked == Some(pos) && self.term.cursor == Cursor::Adrift { y: pos.y })
+            && !(self.walked == Some(pos) && self.term.cursor == Some(Cursor::Adrift { y: pos.y }))
     }
 
     /// Leave the cursor at `pos` after every frame, until
@@ -407,24 +565,50 @@ impl Renderer {
     /// past a cluster the terminal may draw at another width. A column one
     /// past the last means the terminal waits to wrap.
     pub fn tracked_cursor(&self) -> Option<Position> {
-        match self.term.cursor {
-            Cursor::Unknown | Cursor::Adrift { .. } => None,
+        match self.term.cursor? {
             Cursor::At { x, y } => Some(Position::new(x, y)),
-            Cursor::PendingWrap { y } => Some(Position::new(self.term.width, y)),
+            Cursor::Wrapping { y } => Some(Position::new(self.term.width, y)),
+            Cursor::Adrift { .. } => None,
         }
     }
 
+    /// Whether the terminal holds tab stops this renderer set, or may: the
+    /// host puts back one every eight columns before the terminal changes
+    /// hands, and then calls [`forget_tab_stops`](Self::forget_tab_stops).
+    /// Only with [`Optimizations::TAB_STOPS`].
+    pub fn sets_tab_stops(&self) -> bool {
+        self.term.tabs != Some(Stops::DEFAULT)
+    }
+
+    /// Note that the terminal's tab stops are one every eight columns
+    /// again, put back by other means. Writes nothing.
+    pub fn forget_tab_stops(&mut self) {
+        self.term.know_tabs(Some(Stops::DEFAULT));
+    }
+
     /// Note that something else moved the cursor. A screen's next move is
-    /// absolute; a band takes the cursor's row as its first.
+    /// absolute. A band takes the cursor's row as its first and draws
+    /// itself there again from scratch, since its rows are no longer found
+    /// from where it was.
     pub fn invalidate_tracked_cursor(&mut self) {
-        self.term.cursor = Cursor::Unknown;
+        self.term.cursor = None;
+        if self.term.band() {
+            self.term.set_addressing(Addressing::Band { reached: 1 });
+            self.known = Known::Nothing;
+        }
+    }
+
+    /// Note that something else returned the carriage or moved the cursor
+    /// along its row, which stays known.
+    pub(crate) fn lose_cursor_column(&mut self) {
+        self.term.cursor = (self.term.cursor).map(|cursor| Cursor::Adrift { y: cursor.row() });
     }
 
     /// Note that the cursor is at `pos`, placed there by other means. Writes
     /// nothing.
     pub fn set_tracked_cursor(&mut self, pos: impl Into<Position>) {
-        let pos = pos.into();
-        self.term.cursor = Cursor::At { x: pos.x, y: pos.y };
+        let Position { x, y } = pos.into();
+        self.term.cursor = Some(Cursor::At { x, y });
     }
 
     // --- The pen ---------------------------------------------------------
@@ -439,16 +623,29 @@ impl Renderer {
     }
 
     /// Note that something else changed the terminal's pen, so the next
-    /// frame sets it from a reset.
+    /// frame sets it from a reset, and closes any link it opened.
     pub fn forget_pen(&mut self) {
+        self.lose_pen();
+    }
+
+    /// Forget the pen and any link something else may have opened.
+    fn lose_pen(&mut self) {
         self.term.pen = None;
+        self.term.link = LinkState::Unknown;
+    }
+
+    /// Forget the pen, the link, and the set G1 holds, any of which
+    /// something else that wrote may have changed.
+    fn lose_state(&mut self) {
+        self.lose_pen();
+        self.term.graphics = false;
     }
 
     /// Note that the terminal's pen is the default and no link is open, as
     /// after the application wrote its own reset. Writes nothing.
     pub fn assume_default_pen(&mut self) {
         self.term.pen = Some(Pen::DEFAULT);
-        self.term.linked = false;
+        self.term.link = LinkState::Closed;
     }
 
     // --- What the terminal shows -----------------------------------------
@@ -462,19 +659,25 @@ impl Renderer {
         P: Plane<Pen>,
     {
         let current = self.drawn == Some(Drawn::of(canvas.width, canvas.height, &canvas.atlas));
+        if !current {
+            // What the renderer knows names another table's entries.
+            canvas
+                .atlas
+                .compact(&mut [(&mut canvas.planes.glyphs, &mut canvas.planes.pens)]);
+            return;
+        }
         let mut wire = [self.term.pen.unwrap_or_default()];
+        let shown = self.term.shown.renamed();
         canvas.atlas.compact(&mut [
             (&mut canvas.planes.glyphs, &mut canvas.planes.pens),
-            (&mut self.term.shown.glyphs, &mut self.term.shown.pens),
-            (&mut [], &mut self.projected),
+            (&mut shown.glyphs, &mut shown.pens),
+            (&mut [], &mut self.projection.pens),
             (&mut [], &mut wire),
         ]);
         if self.term.pen.is_some() {
             self.term.pen = Some(wire[0]);
         }
-        if current {
-            self.drawn = Some(Drawn::of(canvas.width, canvas.height, &canvas.atlas));
-        }
+        self.drawn = Some(Drawn::of(canvas.width, canvas.height, &canvas.atlas));
     }
 
     /// Forget what the terminal shows, as after something else wrote to it.
@@ -484,30 +687,44 @@ impl Renderer {
     pub fn invalidate(&mut self) {
         self.known = Known::Nothing;
         if !self.term.band() {
-            self.term.cursor = Cursor::Unknown;
+            self.term.cursor = None;
         }
-        self.term.pen = None;
+        self.lose_state();
+    }
+
+    /// Forget what the terminal shows, as [`invalidate`](Self::invalidate)
+    /// does, after a change that writes nothing, such as a new size: the
+    /// link and the set G1 holds, which only a writer changes, stay known.
+    pub(crate) fn repaint(&mut self) {
+        let (link, graphics) = (self.term.link, self.term.graphics);
+        self.invalidate();
+        (self.term.link, self.term.graphics) = (link, graphics);
     }
 
     /// Forget what `len` cells from `(x, y)` show, as after something else
-    /// drew there, and where the cursor and pen are. The next frame draws
-    /// them again. Without an image every row is drawn again.
+    /// drew there, and the pen it may have changed. The next frame draws
+    /// them again; without an image, every row. A screen forgets the cursor
+    /// too. A band keeps it, since the cursor is how it finds its rows: a
+    /// writer that moved it also calls
+    /// [`invalidate_tracked_cursor`](Self::invalidate_tracked_cursor).
     pub fn forget_cells(&mut self, x: u16, y: u16, len: u16) {
-        if !self.term.forget_cells(x, y, len) {
-            self.doubt();
+        let x = usize::from(x);
+        self.known = self.known.max(Known::Doubtful);
+        (self.term.shown).forget_cells(y.into(), x..x + usize::from(len));
+        if !self.term.band() {
+            self.term.cursor = None;
         }
-        self.term.cursor = Cursor::Unknown;
-        self.term.pen = None;
+        self.lose_state();
     }
 
     /// Note that the screen was erased with the default pen, as by
     /// `CSI 2 J`, so every cell is blank. Whoever erased it may also have
     /// moved the cursor and changed the pen.
     pub fn assume_blank(&mut self) {
-        self.term.assume_blank();
+        self.term.shown.clear();
         self.known = Known::Doubtful;
-        self.term.cursor = Cursor::Unknown;
-        self.term.pen = None;
+        self.term.cursor = None;
+        self.lose_state();
     }
 
     // --- Settings --------------------------------------------------------
@@ -520,19 +737,26 @@ impl Renderer {
         if self.placement() == placement {
             return;
         }
-        if let Addressing::Band { reached } = self.term.addressing {
-            self.parked = Some((self.term.cursor, reached));
+        if self.term.band() {
+            self.parked = Some(Parked {
+                addressing: self.term.addressing,
+                cursor: self.term.cursor,
+                last: self.last.take(),
+            });
         }
         let (addressing, cursor) = match placement {
-            Placement::Fullscreen => (Addressing::Screen, Cursor::Unknown),
-            Placement::Shared => (Addressing::Shared, Cursor::Unknown),
+            Placement::Fullscreen => (Addressing::Screen, None),
+            Placement::Shared => (Addressing::Shared, None),
             Placement::Inline => {
-                let (cursor, reached) = self.parked.take().unwrap_or((Cursor::Unknown, 1));
-                (Addressing::Band { reached }, cursor)
+                let band = self.parked.take().unwrap_or(Parked::NEW);
+                self.last = band.last;
+                (band.addressing, band.cursor)
             }
         };
         self.term.set_addressing(addressing);
+        let link = self.term.link;
         self.invalidate();
+        self.term.link = link;
         self.term.cursor = cursor;
         self.walked = None;
     }
@@ -552,9 +776,9 @@ impl Renderer {
         if self.options.history != history {
             self.options.history = history;
             self.scratch = Scratch::default();
-            self.projected = Vec::new();
+            self.projection = Projection::default();
             self.drawn = None;
-            self.invalidate();
+            self.repaint();
         }
     }
 
@@ -564,8 +788,12 @@ impl Renderer {
     }
 
     /// Choose what follows a cluster the terminal may draw at another width.
+    /// A change draws every row again, laid out the new way.
     pub fn set_drift(&mut self, drift: Drift) {
-        self.options.drift = drift;
+        if self.options.drift != drift {
+            self.options.drift = drift;
+            self.doubt();
+        }
     }
 
     /// What follows a cluster the terminal may draw at another width.
@@ -578,7 +806,7 @@ impl Renderer {
     pub fn set_color_profile(&mut self, profile: Profile) {
         if profile != self.term.caps.profile {
             self.term.caps.profile = profile;
-            self.projected = Vec::new();
+            self.projection = Projection::default();
             // The terminal's pen was reduced by the old profile, unless it
             // is the default, which every profile draws alike.
             if self.term.pen != Some(Pen::DEFAULT) {
@@ -626,11 +854,12 @@ impl Renderer {
     /// it does unless the application turned it off.
     pub fn set_autowrap(&mut self, autowrap: bool) {
         if autowrap != self.term.caps.autowrap
-            && matches!(self.term.cursor, Cursor::PendingWrap { .. })
+            && let Some(Cursor::Wrapping { y }) = self.term.cursor
         {
             // Without autowrap the cursor stops on the last column; with it,
-            // it waits to wrap. Which one it is now is not known.
-            self.term.cursor = Cursor::Unknown;
+            // it waits to wrap. Which one it is now is not known, only the
+            // row.
+            self.term.cursor = Some(Cursor::Adrift { y });
         }
         self.term.caps.autowrap = autowrap;
     }
@@ -692,7 +921,9 @@ impl Renderer {
     /// A band's rows from the top that the terminal holds, past which a
     /// line feed scrolls.
     pub(crate) fn release_rows(&mut self, count: u16) {
+        let width = self.term.width;
         self.term.release_rows(count);
+        self.projection.release_rows(count, width);
         if let Some(drawn) = &mut self.drawn {
             drawn.size.height = drawn.size.height.saturating_sub(count);
         }
@@ -705,15 +936,40 @@ impl Renderer {
         self.walked = None;
     }
 
+    /// How frames reach the screen: an update the caller brackets wins over
+    /// the frame's own markers.
+    fn presentation(&self) -> Presentation {
+        if self.options.external_sync {
+            Presentation::External
+        } else if self.options.sync {
+            Presentation::Synchronized
+        } else {
+            Presentation::Immediate
+        }
+    }
+
+    /// What hides a frame until it is whole. Inside an update the caller
+    /// brackets, nothing does: the frame's own end would end the caller's.
+    fn veil(&self) -> Veil {
+        match self.presentation() {
+            Presentation::Synchronized if self.term.caps.has(Optimizations::SYNC_DCS) => {
+                Veil::SyncDcs
+            }
+            Presentation::Synchronized => Veil::Sync,
+            Presentation::Immediate if self.options.cursor_visible => Veil::HiddenCursor,
+            Presentation::Immediate | Presentation::External => Veil::None,
+        }
+    }
+
     /// The scrolls a frame may use: any that a frame presented at once
     /// hides, otherwise only those that land every row they move.
     pub(crate) fn scrolls(&self) -> Scrolls {
-        if !self.options.scroll || self.term.band() {
+        if !self.options.scroll {
             Scrolls::None
-        } else if self.options.sync || self.options.external_sync {
-            Scrolls::Repaired
-        } else {
+        } else if self.presentation() == Presentation::Immediate {
             Scrolls::Exact
+        } else {
+            Scrolls::Repaired
         }
     }
 
@@ -746,44 +1002,77 @@ fn clamp(pos: Position, size: Size) -> Position {
     }
 }
 
-/// The modes one frame is wrapped in, closed again before the frame ends:
-/// synchronized output, or for an unsynchronized frame a visible cursor
-/// hidden meanwhile.
-struct Bracket {
-    start: usize,
-    sync: bool,
-    hide: bool,
+/// The longest frame body sent without its veil, well inside one write
+/// that a pipe keeps whole (`PIPE_BUF` is at least 512 bytes) and one TCP
+/// segment.
+const ATOMIC: usize = 128;
+
+/// What hides a frame while the terminal reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Veil {
+    None,
+    /// The visible cursor is hidden, so it does not dance across the cells.
+    HiddenCursor,
+    /// Synchronized output holds the frame back until it ends.
+    Sync,
+    /// The same, in its DCS form.
+    SyncDcs,
 }
 
-impl Bracket {
-    fn open(out: &mut Vec<u8>, sync: bool, cursor_visible: bool) -> Self {
-        let frame = Self {
-            start: out.len(),
-            sync,
-            hide: cursor_visible && !sync,
-        };
-        if sync {
-            Mode::SYNCHRONIZED_OUTPUT.push_set(out);
+impl Veil {
+    fn draw(self, out: &mut Vec<u8>) {
+        match self {
+            Self::None => {}
+            Self::HiddenCursor => out.emit(ResetMode(Mode::CURSOR_VISIBLE)),
+            Self::Sync => out.emit(SetMode(Mode::SYNCHRONIZED_OUTPUT)),
+            Self::SyncDcs => out.emit(BeginSync),
         }
-        if frame.hide {
-            Mode::CURSOR_VISIBLE.push_reset(out);
-        }
-        frame
     }
 
-    /// Close the frame whose body starts at `body`, or take it back when
-    /// it wrote nothing that matters. Returns whether it stands.
-    fn close(self, out: &mut Vec<u8>, body: usize, resized: bool) -> bool {
-        if out.len() == body && !resized {
-            out.truncate(self.start);
-            return false;
+    fn lift(self, out: &mut Vec<u8>) {
+        match self {
+            Self::None => {}
+            Self::HiddenCursor => out.emit(SetMode(Mode::CURSOR_VISIBLE)),
+            Self::Sync => out.emit(ResetMode(Mode::SYNCHRONIZED_OUTPUT)),
+            Self::SyncDcs => out.emit(EndSync),
         }
-        if self.hide {
-            Mode::CURSOR_VISIBLE.push_set(out);
+    }
+}
+
+/// A frame as it is written: its veil from `start`, and what it draws from
+/// `body` on.
+struct Frame {
+    veil: Veil,
+    start: usize,
+    body: usize,
+}
+
+impl Frame {
+    fn open(out: &mut Vec<u8>, veil: Veil) -> Self {
+        let start = out.len();
+        veil.draw(out);
+        Self {
+            veil,
+            start,
+            body: out.len(),
         }
-        if self.sync {
-            Mode::SYNCHRONIZED_OUTPUT.push_reset(out);
+    }
+
+    /// End the frame, and return whether it wrote anything.
+    ///
+    /// A body of at most [`ATOMIC`] bytes, such as a typed character or a
+    /// ticking clock, goes out without its veil: it is written at once, and
+    /// a terminal reads what arrives in one piece before it draws, so none
+    /// shows it half done or the cursor on its way. A frame that `repaired`
+    /// rows it moved keeps its veil however short, since that is what makes
+    /// the moves unseen.
+    fn close(self, out: &mut Vec<u8>, repaired: bool) -> bool {
+        let written = out.len() - self.body;
+        if written == 0 || written <= ATOMIC && !repaired {
+            out.drain(self.start..self.body);
+        } else {
+            self.veil.lift(out);
         }
-        true
+        written > 0
     }
 }

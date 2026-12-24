@@ -1,53 +1,47 @@
 //! Rendering without an image of the terminal: what was painted since the
 //! last render is the update.
 
-use super::super::canvas::{Canvas, Span};
+use super::super::canvas::{Span, View};
 use super::super::renderer::Renderer;
-use super::super::term::{Out, Stroke, Text};
-use super::super::{Glyph, Pen, Plane, RowDamage};
+use super::super::term::{Addressing, Edit, EditOp, Out, Stroke, Text};
+use super::super::{Glyph, Pen};
 use super::MIN_ERASE;
-use super::diff::Cells;
+use super::diff::{Cell, Cells};
 
 impl Renderer {
-    /// Repaint what was painted in `canvas` since the last render, with no
-    /// image of what the terminal shows: the damage itself is the update.
+    /// Repaint the cells of `next` that `damage` names, painted since the
+    /// last render, with no image of what the terminal shows.
     /// With `erased`, the terminal was just cleared to blanks.
-    pub(crate) fn encode_damage<G, P, D>(
+    pub(crate) fn encode_damage(
         &mut self,
-        canvas: &mut Canvas<G, P, D>,
-        bytes: &mut Vec<u8>,
+        next: View<'_>,
+        damage: &mut [Span],
+        o: &mut Out<'_>,
         erased: bool,
-    ) where
-        G: Plane<Glyph>,
-        P: Plane<Pen>,
-        D: Plane<RowDamage>,
-    {
-        let mut out = Out {
-            bytes,
-            pens: &canvas.atlas.pens,
-            clusters: &canvas.atlas.clusters,
-        };
-        let flow = self.flows() && canvas.atlas.clusters.any_uncertain();
-        let next = canvas.planes.view();
-        let w = usize::from(canvas.width);
+    ) {
+        let flow = self.flows() && o.clusters.any_uncertain();
+        let w = self.term.w();
         let profile = self.term.caps.profile;
+        let shared = self.term.addressing == Addressing::Shared;
         // With no image of the screen, a row may still hold a cluster the
         // terminal drew at another width, so touched rows are laid out
-        // whole by the terminal once any such cluster exists.
-        for (y, damage) in canvas.damage.iter_mut().enumerate() {
+        // whole by the terminal once any such cluster exists: rows the
+        // canvas paints whole, as the erase that starts them takes every
+        // cell.
+        for (y, damage) in damage.iter_mut().enumerate() {
             let span = std::mem::replace(damage, Span::CLEAN);
             if !span.changed() {
                 continue;
             }
             let row = y * w;
-            if flow {
+            if flow && !(shared && next.glyphs[row..row + w].contains(&Glyph::UNKNOWN)) {
                 let last = next.glyphs[row..row + w]
                     .iter()
                     .zip(&next.pens[row..row + w])
                     .rposition(|(&g, &p)| g != Glyph::SPACE || p != Pen::DEFAULT)
                     .map_or(0, |i| i + 1);
                 self.term
-                    .flow(&mut out, &next, y as u16, 0..last, Some(Pen::DEFAULT));
+                    .flow(o, &next, y as u16, 0..last, Some(Pen::DEFAULT));
                 continue;
             }
             let mut x = usize::from(span.lo);
@@ -60,7 +54,7 @@ impl Renderer {
                 let raw = next.pens[row + w - 1];
                 let blank = raw.reduced(profile);
                 if self.term.erasable(blank) {
-                    let count = Cells::of(&next, row + x..row + w).trailing(Glyph::SPACE.0, raw.0);
+                    let count = Cells::of(&next, row + x..row + w).trailing(Cell::blank(raw));
                     if count >= MIN_ERASE {
                         hi -= count;
                         tail = Some(blank);
@@ -91,8 +85,7 @@ impl Renderer {
                     let mut ascii = glyph.is_ascii();
                     while end < hi {
                         let g = next.glyphs[row + end];
-                        if g == Glyph::UNKNOWN
-                            || g.cluster_index().is_some()
+                        if g.cluster_index().is_some()
                             || g.is_continuation()
                             || next.pens[row + end] != raw
                             || (erased && g == Glyph::SPACE && raw == Pen::DEFAULT)
@@ -117,11 +110,13 @@ impl Renderer {
                     pen: pen.reduced(profile),
                     text,
                 };
-                self.term.draw::<false>(&mut out, &next, stroke, None);
+                self.term.paint(o, &next, stroke, None);
                 x = end;
             }
             if let Some(blank) = tail {
-                self.term.erase_right(&mut out, hi, y as u16, blank);
+                let (x, y) = (hi as u16, y as u16);
+                let op = EditOp::EraseRest { from: x, blank };
+                self.term.edit(o, Edit { x, y, op });
             }
         }
     }

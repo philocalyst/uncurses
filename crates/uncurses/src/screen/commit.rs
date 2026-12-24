@@ -1,6 +1,8 @@
 use std::io::{self, Write};
 
 use super::Screen;
+use crate::ansi::c0::{Cr, Lf};
+use crate::ansi::emit::Sink;
 use crate::layout::Position;
 
 impl<W: Write> Screen<W> {
@@ -22,8 +24,12 @@ impl<W: Write> Screen<W> {
         self.render()?;
         let height = self.canvas.height();
         if count == height {
+            // The line feed scrolls at the foot with the pen's background,
+            // and the move leaves the cursor on the first column.
             self.stage_move_cursor_to(Position::new(0, height - 1));
-            self.queue.extend_from_slice(b"\r\n");
+            self.renderer.reset_pen(&mut self.queue);
+            let at_start = self.renderer.tracked_cursor() == Some(Position::new(0, height - 1));
+            self.queue.emit(((!at_start).then_some(Cr), Lf));
             self.renderer.set_tracked_cursor(Position::new(0, height));
         } else if self
             .renderer

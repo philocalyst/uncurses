@@ -506,8 +506,27 @@ impl<I: Input, O: Write> Program<I, O> {
     /// Emit the alternate-screen switch and bring the screen and the
     /// per-buffer modes with it. Always emits the mode; the bookkeeping runs
     /// only on an actual transition.
+    ///
+    /// Tab stops of the renderer's own are put back first: some terminals
+    /// keep stops for each buffer, so the one left behind would keep them.
+    /// Entering again may clear the alternate screen, as Ghostty does, so
+    /// the screen is drawn again.
     pub(super) fn set_alt_screen(&mut self, enter: bool) -> io::Result<()> {
         let changed = self.state.alt_screen != enter;
+        if changed && self.screen.renderer().sets_tab_stops() {
+            self.reset_tab_stops()?;
+            let renderer = self.screen.renderer_mut();
+            renderer.forget_tab_stops();
+            renderer.lose_cursor_column();
+        }
+        if enter && !changed {
+            self.screen.renderer_mut().repaint();
+        }
+        // The switch saves the pen with the cursor, and the other buffer
+        // starts with it.
+        if changed {
+            self.screen.reset_pen();
+        }
         if enter {
             mode::Mode::ALT_SCREEN_SAVE_CURSOR.set(&mut self.screen)?;
         } else {
@@ -885,6 +904,11 @@ impl<I: Input, O: Write> Program<I, O> {
         // Park the cursor below the managed area before any teardown, so the
         // shell prompt lands where the user expects.
         self.screen.park_cursor()?;
+        // The renderer's tab stops are the terminal's until put back.
+        if self.screen.renderer().sets_tab_stops() {
+            self.reset_tab_stops()?;
+            self.screen.renderer_mut().forget_tab_stops();
+        }
         if !self.state.cursor_visible {
             mode::Mode::CURSOR_VISIBLE.set(&mut self.screen)?;
         }

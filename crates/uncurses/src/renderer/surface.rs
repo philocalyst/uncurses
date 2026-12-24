@@ -45,6 +45,14 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> Drop for Edit<'_, G, P
             return;
         };
         let glyph = frame.planes.glyphs[i];
+        // An unpainted cell reads as a blank: left a blank, it stays
+        // unpainted.
+        if glyph == Glyph::UNKNOWN {
+            if *cell != Cell::BLANK {
+                frame.set_cell(*pos, cell);
+            }
+            return;
+        }
         if cell.width() != glyph.width() || cell.content() != &*frame.text(glyph) {
             frame.set_cell(*pos, cell);
             return;
@@ -123,15 +131,19 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> SurfaceMut for Canvas<
         let text = cell.content();
         let glyph = match Glyph::encoding(text, width) {
             Some(Some(glyph)) => glyph,
-            Some(None) => return,
+            // One scalar given a width it does not draw at.
+            Some(None) => {
+                let pen = self.cell_pen(cell);
+                self.put_forced(pos.x, pos.y, text, width, pen);
+                return;
+            }
             None => {
                 let held = self.planes.glyphs[i];
                 // A cell takes the cluster it holds when a frame is drawn
                 // again: comparing the text finds it without a lookup.
                 match held.cluster_index() {
                     Some(index)
-                        if held != Glyph::UNKNOWN
-                            && held.width() == width
+                        if held.width() == width
                             && !text.is_empty()
                             && self.atlas.clusters.holds(index, text) =>
                     {
@@ -143,7 +155,11 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> SurfaceMut for Canvas<
                         text => self.atlas.glyph_of_width(text, width),
                     } {
                         Some(glyph) => glyph,
-                        None => return,
+                        None => {
+                            let pen = self.cell_pen(cell);
+                            self.put_forced(pos.x, pos.y, text, width, pen);
+                            return;
+                        }
                     },
                 }
             }
@@ -154,8 +170,7 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> SurfaceMut for Canvas<
         if self.planes.glyphs[i] == glyph
             && glyph != Glyph::SPACE
             && usize::from(pos.x) + usize::from(width) <= usize::from(self.width)
-            && pens[i] == pen
-            && (width == 1 || pens.get(i + 1) == Some(&pen))
+            && pens[i..i + usize::from(width)].iter().all(|&p| p == pen)
         {
             return;
         }
@@ -169,6 +184,11 @@ impl<G: Plane<Glyph>, P: Plane<Pen>, D: Plane<RowDamage>> TextSurface for Canvas
     }
     fn eaw_wide(&self) -> bool {
         self.width_policy().eaw_wide
+    }
+    /// Printable ASCII measures a column a byte, without segmenting it.
+    fn str_width(&self, s: &str) -> u16 {
+        let policy = self.width_policy();
+        crate::text::literal_width(s, policy.mode, policy.eaw_wide)
     }
     fn set_str(
         &mut self,

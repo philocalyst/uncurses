@@ -1,6 +1,7 @@
-//! Scanning text in address order, a word or vector at a time.
+//! Lanes of cells and of bits, a word or vector at a time.
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u32x8, u64x8};
+use super::Glyph;
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u8x64, u32x8, u64x8};
 
 /// Short strings use the target baseline. This is a compile-time choice,
 /// including on machines which also support wider vectors.
@@ -40,19 +41,34 @@ fn prefix<S: Simd>(s: S, bytes: &[u8]) -> usize {
         .count()
 }
 
+/// All of `bytes` side by side.
+#[inline(always)]
+pub(in crate::renderer) fn load<S: Simd>(s: S, bytes: &[u8; 64]) -> u8x64<S> {
+    u8x64::load_array_ref(s, bytes)
+}
+
+/// The low `n` bits, for `n` up to 64.
+#[inline(always)]
+pub(in crate::renderer) fn below(n: usize) -> u64 {
+    1u64.checked_shl(n as u32).map_or(u64::MAX, |bit| bit - 1)
+}
+
+/// The bits set in `mask`, from the lowest.
+#[inline(always)]
+pub(in crate::renderer) fn ones(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let bit = mask.trailing_zeros() as usize;
+        (mask != 0).then(|| {
+            mask &= mask - 1;
+            bit
+        })
+    })
+}
+
 /// Indices of the spaces to paint with the blank pen.
 #[inline(always)]
 pub(super) fn spaces(bytes: &[u8; 16]) -> impl Iterator<Item = usize> {
-    let mut bits =
-        dispatch!(Level::baseline(), s => u8x16::from_slice(s,bytes).simd_eq(0x20).to_bitmask());
-    std::iter::from_fn(move || {
-        if bits == 0 {
-            return None;
-        }
-        let i = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        Some(i)
-    })
+    ones(dispatch!(Level::baseline(), s => u8x16::from_slice(s,bytes).simd_eq(0x20).to_bitmask()))
 }
 
 /// Compare incoming ASCII with its destination before the store destroys
@@ -92,6 +108,54 @@ pub(super) fn first<S: Simd>(s: S, a: &[u32], b: &[u32], x: &[u64], y: &[u64]) -
         i += 1;
     }
     i
+}
+
+/// The cells whose glyphs differ, and those whose pens do.
+#[inline(always)]
+pub(super) fn compare(g: &[u32; 8], p: &[u64; 8], old: &[u32; 8], saved: &[u64; 8]) -> (u64, u64) {
+    dispatch!(Level::baseline(), s => (
+        u32x8::from_slice(s, g).simd_ne(u32x8::from_slice(s, old)).to_bitmask(),
+        u64x8::from_slice(s, p).simd_ne(u64x8::from_slice(s, saved)).to_bitmask(),
+    ))
+}
+
+/// Which of eight cells differ between the frames, and which continue a wide
+/// glyph in the painted one and in the shown one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Eight {
+    pub changed: u64,
+    pub next: u64,
+    pub shown: u64,
+}
+
+impl Eight {
+    /// Look at cells of glyphs `g` and pens `p` over `old` and `saved`.
+    #[inline(always)]
+    pub fn of(g: &[u32; 8], p: &[u64; 8], old: &[u32; 8], saved: &[u64; 8]) -> Self {
+        dispatch!(Level::baseline(), s => {
+            let (next, shown) = (u32x8::from_slice(s, g), u32x8::from_slice(s, old));
+            let ink = u64x8::from_slice(s, p).simd_ne(u64x8::from_slice(s, saved));
+            let changed = next.simd_ne(shown) | fearless_simd::mask32x8::from(ink);
+            let mut eight = Self {
+                changed: changed.to_bitmask(),
+                ..Self::default()
+            };
+            // Hardly any row holds a wide glyph.
+            let inner = Glyph::CONTINUATION.0;
+            let (next, shown) = (next.simd_eq(inner), shown.simd_eq(inner));
+            if (next | shown).any_true() {
+                eight.next = next.to_bitmask();
+                eight.shown = shown.to_bitmask();
+            }
+            eight
+        })
+    }
+}
+
+/// Which of the glyphs `g` are `glyph`.
+#[inline(always)]
+pub(super) fn holding(g: &[u32; 8], glyph: u32) -> u64 {
+    dispatch!(Level::baseline(), s => u32x8::from_slice(s, g).simd_eq(glyph).to_bitmask())
 }
 
 /// Two classifications from one set of loads. Callers which only want

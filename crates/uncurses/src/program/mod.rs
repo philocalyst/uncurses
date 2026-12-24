@@ -127,6 +127,14 @@ where
     /// Interrupts a shared reader without acquiring its source lock.
     source_waker: crate::event::Waker,
     state: state::State,
+    /// What the program last gave the screen to draw with.
+    optimizations: Optimizations,
+    /// What the environment suggested, which answers from the terminal
+    /// correct.
+    baseline: Optimizations,
+    /// Whether the terminal resets its tab stops for DECST8C, once its
+    /// name says; until then the environment tells.
+    decst8c: Option<bool>,
     options: ProgramOptions,
     /// Physical screen coordinate (0-based, from the terminal's top-left) of
     /// the managed area's top-left cell, set by
@@ -179,6 +187,13 @@ pub struct ProgramOptions {
     /// The first supporting record settles this preference, including an
     /// opt-out. Use this preference for a session-wide choice.
     pub prefer_synchronized_output: bool,
+    /// Draw with the sequences the terminal's answers confirm it takes, as
+    /// [`Optimizations::with_probed`] reads them.
+    ///
+    /// Defaults to `true`. Takes effect through [`Program::apply_defaults`],
+    /// and only shortens later frames. Optimizations the application sets
+    /// with [`Screen::set_optimizations`] take precedence.
+    pub prefer_probed_optimizations: bool,
 }
 
 bitflags! {
@@ -241,6 +256,7 @@ impl Default for ProgramOptions {
             prefer_grapheme_clusters: true,
             prefer_in_band_resize: true,
             prefer_synchronized_output: true,
+            prefer_probed_optimizations: true,
             ..Self::new()
         }
     }
@@ -261,6 +277,7 @@ impl ProgramOptions {
             prefer_grapheme_clusters: false,
             prefer_in_band_resize: false,
             prefer_synchronized_output: false,
+            prefer_probed_optimizations: false,
         }
     }
 }
@@ -527,6 +544,9 @@ where
     ///   Rewrite existing text after a change.
     /// - An `RGB` or `Tc` reply can upgrade detected ANSI colors to truecolor.
     ///   Explicit program options and color-disabled profiles are preserved.
+    /// - Later frames use the shorter sequences the answers confirm, as
+    ///   [`Optimizations::with_probed`] reads them, while the screen still has
+    ///   the optimizations the program gave it.
     ///
     /// Each call applies the available measurements. Call
     /// [`Screen::set_ambiguous_wide`](crate::renderer::Canvas::set_ambiguous_wide)
@@ -586,12 +606,44 @@ where
             self.screen
                 .set_color_profile(crate::color::Profile::TrueColor);
         }
+        if self.options.prefer_probed_optimizations {
+            self.adopt_optimizations(caps);
+        }
+        if let Some(decst8c) = caps.terminal_name().and_then(Optimizations::named_decst8c) {
+            self.decst8c = Some(decst8c);
+        }
         Ok(())
+    }
+
+    /// Give the screen what `caps` confirms, unless the application has given
+    /// it other optimizations than the program did. The flags of the line
+    /// discipline do not tell: raw mode and the caller both set those.
+    ///
+    /// The answers correct the environment's guess afresh each time, so a
+    /// later answer can take back what an earlier one granted.
+    fn adopt_optimizations(&mut self, caps: &Capabilities) {
+        const HOST: Optimizations = Optimizations::HOST;
+        let current = self.screen.optimizations();
+        if self.owns_optimizations() {
+            let guess = self.baseline.difference(HOST) | current.intersection(HOST);
+            self.optimizations = guess.with_probed(caps);
+            self.screen.set_optimizations(self.optimizations);
+        }
+    }
+
+    /// Whether the screen draws with what the program gave it, apart from
+    /// the flags of the line discipline, rather than what the application
+    /// chose.
+    fn owns_optimizations(&self) -> bool {
+        const HOST: Optimizations = Optimizations::HOST;
+        self.screen.optimizations().difference(HOST) == self.optimizations.difference(HOST)
     }
 
     /// Enable [`TABS`](Optimizations::TABS) and [`BS`](Optimizations::BS),
     /// the two optimizations raw mode makes safe: `\t` and `\x08` now
     /// reach the terminal intact instead of being rewritten on the way.
+    /// [`TAB_STOPS`](Optimizations::TAB_STOPS) comes with them, since the
+    /// program puts back the tab stops whenever it hands the terminal back.
     ///
     /// On Unix raw mode clears `OPOST`, disabling output processing
     /// wholesale, so the kernel can no longer expand `\t` into spaces. On
@@ -609,10 +661,21 @@ where
     /// Runs after every successful `make_raw`, including
     /// [`resume`](Self::resume), since whatever ran while paused may have
     /// put the terminal back into cooked mode.
+    ///
+    /// `TAB_STOPS` changes what the terminal keeps, so it comes only with
+    /// optimizations the program chose: one the application chose itself
+    /// leaves it as the application did.
     #[cfg(any(unix, windows))]
     fn enable_tabs_and_bs(&mut self) {
-        let opts = self.screen.optimizations().with_tabs(true).with_bs(true);
+        let stops = self.owns_optimizations();
+        let mut opts = self.screen.optimizations().with_tabs(true).with_bs(true);
+        if stops {
+            opts |= Optimizations::TAB_STOPS;
+        }
         self.screen.set_optimizations(opts);
+        if stops {
+            self.optimizations = opts;
+        }
     }
 
     /// Apply the explicit profile or detect one from the environment.
@@ -633,7 +696,7 @@ where
     /// terminal, not to our willingness to use them, so turning `TABS` on
     /// later must not find them unknown.
     fn reset_tab_stops(&mut self) -> io::Result<()> {
-        if Optimizations::supports_decst8c(self.terminal.env()) {
+        if self.uses_decst8c() {
             self.screen
                 .write_all(crate::ansi::screen::SET_TAB_EVERY_8_COLUMNS)?;
         } else {
@@ -641,6 +704,12 @@ where
             crate::ansi::screen::write_reset_tab_stops_every_8(&mut self.screen, width)?;
         }
         self.screen.flush()
+    }
+
+    /// Whether the terminal resets its tab stops for DECST8C.
+    fn uses_decst8c(&self) -> bool {
+        self.decst8c
+            .unwrap_or_else(|| Optimizations::supports_decst8c(self.terminal.env()))
     }
 
     /// Reset LNM (ANSI mode 20) so a `\n` moves the cursor down without
@@ -705,12 +774,16 @@ where
         let mut screen = Screen::new(terminal.output(), size);
         screen.configure_terminal(env, true);
         let source_waker = source.lock().unwrap().waker();
+        let optimizations = screen.optimizations();
         Self {
             terminal,
             screen,
             source,
             source_waker,
             state: state::State::default(),
+            optimizations,
+            baseline: optimizations,
+            decst8c: None,
             options,
             origin: Position::ORIGIN,
         }
@@ -887,7 +960,14 @@ where
         if self.screen.size() == crate::layout::Size::new(ws.col, height) {
             return Ok(());
         }
+        let grew = ws.col > self.screen.size().width;
         self.screen.resize((ws.col, height));
+        // The portable reset set stops only as far as the old width; the
+        // columns past it have none until it runs again.
+        if grew && !self.uses_decst8c() && !self.screen.renderer().sets_tab_stops() {
+            self.reset_tab_stops()?;
+            self.screen.renderer_mut().lose_cursor_column();
+        }
         Ok(())
     }
 
